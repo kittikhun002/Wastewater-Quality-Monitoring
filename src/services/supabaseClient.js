@@ -1,0 +1,818 @@
+import { createClient } from '@supabase/supabase-js';
+import config from '../config';
+
+// สร้าง Supabase Client (ถ้ายังไม่ได้ใส่ Key จะเป็น null เพื่อไม่ให้แอปแครช)
+export const supabase = config.hasValidSupabase
+  ? createClient(config.supabaseUrl, config.supabaseAnonKey)
+  : null;
+
+function toNullableNumber(value) {
+  if (value === null || value === undefined || value === '' || value === '-') return null;
+  if (typeof value === 'string' && value.trim() === '') return null;
+  const numeric = Number(value);
+  return Number.isFinite(numeric) ? numeric : null;
+}
+
+function formatMeasurementField(value, digits) {
+  const num = toNullableNumber(value);
+  return num !== null ? num.toFixed(digits) : '-';
+}
+
+// แปลง device_type ของตาราง station ('pre' / 'post') ให้เป็น mode ของหน้าเว็บ ('before' / 'after')
+export function resolveStationMode(station) {
+  const type = String(station?.device_type || '').trim().toLowerCase();
+  if (type === 'post' || type === 'after') return 'after';
+  if (type === 'pre' || type === 'before') return 'before';
+  const code = String(station?.device_code || station?.station_name || '').toLowerCase();
+  if (code.includes('after') || code.includes('หลัง')) return 'after';
+  return 'before';
+}
+
+// ตรวจสอบว่าเป็นสถานีทดสอบหรือไม่ (เช่น สถานีทดสอบ / wastewatertest)
+export function isTestStation(station) {
+  const code = String(station?.device_code || '').toLowerCase();
+  const name = String(station?.station_name || '').toLowerCase();
+  return code.includes('test') || name.includes('test') || name.includes('ทดสอบ');
+}
+
+// คำนวณสถานะสถานีจากเวลา last_seen (ออนไลน์ถ้าส่งข้อมูลภายใน 30 นาทีล่าสุด)
+export function deriveStationStatus(lastSeen) {
+  if (!lastSeen) return 'offline';
+  const ts = Date.parse(lastSeen);
+  if (!Number.isFinite(ts)) return 'offline';
+  const diffMs = Date.now() - ts;
+  if (diffMs <= 30 * 60 * 1000) return 'active';
+  if (diffMs <= 24 * 60 * 60 * 1000) return 'maintenance';
+  return 'offline';
+}
+
+// แปลงแถวจากตาราง measurement_data (เซ็นเซอร์อัตโนมัติ — อ่านอย่างเดียว)
+export function formatMeasurementDataRow(r, stationMap = {}) {
+  const station = stationMap[r.station_id];
+  const mode = resolveStationMode(station);
+  const isBefore = mode === 'before';
+
+  return {
+    id: `db-${r.record_id}`,
+    recordId: r.record_id,
+    stationId: r.station_id,
+    stationName: station?.station_name || `Station #${r.station_id}`,
+    deviceCode: station?.device_code || '',
+    isTestStation: isTestStation(station),
+    timestamp: r.measured_at,
+    mode,
+    isManual: false,
+    ph: isBefore ? '-' : formatMeasurementField(r.ph_value, 2),
+    do: isBefore ? '-' : formatMeasurementField(r.do_value, 2),
+    ss: '-',
+    nitrite: '-',
+    nitrate: '-',
+    phosphate: '-',
+    levelIn: '-',
+    levelOut: '-',
+    postPh: isBefore ? formatMeasurementField(r.ph_value, 2) : '-',
+    postDo: isBefore ? formatMeasurementField(r.do_value, 2) : '-',
+    postSs: '-',
+    postNitrite: '-',
+    postNitrate: '-',
+    postPhosphate: '-',
+    postLevelIn: '-',
+    postLevelOut: '-',
+  };
+}
+
+// แปลงแถวจากตาราง manual_measurements (ผลตรวจแล็บ / กรอกด้วยตนเอง)
+export function formatManualMeasurementRow(r) {
+  const isBefore = r.mode === 'pre' || r.mode === 'before';
+  return {
+    id: `manual-${r.id}`,
+    dbId: r.id,
+    hospitalId: r.hospital_id ?? 1,
+    stationId: r.station_id ?? null,
+    isTestStation: false,
+    timestamp: r.measured_at,
+    mode: isBefore ? 'before' : 'after',
+    isManual: true,
+    recordedBy: r.recorded_by || null,
+    note: r.note || null,
+    ph: isBefore ? '-' : formatMeasurementField(r.ph, 2),
+    do: isBefore ? '-' : formatMeasurementField(r.do_value, 2),
+    ss: isBefore ? '-' : formatMeasurementField(r.ss, 1),
+    nitrite: isBefore ? '-' : formatMeasurementField(r.nitrite, 3),
+    nitrate: isBefore ? '-' : formatMeasurementField(r.nitrate, 1),
+    phosphate: isBefore ? '-' : formatMeasurementField(r.phosphate, 2),
+    levelIn: isBefore ? '-' : formatMeasurementField(r.level_in, 1),
+    levelOut: isBefore ? '-' : formatMeasurementField(r.level_out, 1),
+    postPh: isBefore ? formatMeasurementField(r.ph, 2) : '-',
+    postDo: isBefore ? formatMeasurementField(r.do_value, 2) : '-',
+    postSs: isBefore ? formatMeasurementField(r.ss, 1) : '-',
+    postNitrite: isBefore ? formatMeasurementField(r.nitrite, 3) : '-',
+    postNitrate: isBefore ? formatMeasurementField(r.nitrate, 1) : '-',
+    postPhosphate: isBefore ? formatMeasurementField(r.phosphate, 2) : '-',
+    postLevelIn: isBefore ? formatMeasurementField(r.level_in, 1) : '-',
+    postLevelOut: isBefore ? formatMeasurementField(r.level_out, 1) : '-',
+  };
+}
+
+function formatUserProfileRow(u, hospitalMap = {}) {
+  return {
+    id: u.user_id,
+    authUserId: u.auth_user_id || null,
+    name: u.full_name,
+    email: u.email,
+    role: u.role || 'user',
+    status: u.status || 'pending',
+    hospitalId: u.hospital_id ?? 1,
+    hospital: u.hospital_id === 1 || !u.hospital_id ? 'pranangklao' : (hospitalMap[u.hospital_id] || 'pranangklao'),
+    requestedAt: u.requested_at || u.created_at,
+  };
+}
+
+function formatSystemLogRow(l) {
+  return {
+    id: `log-${l.log_id}`,
+    logId: l.log_id,
+    hospitalId: l.hospital_id ?? 1,
+    actorEmail: l.actor_email || null,
+    timestamp: l.created_at,
+    type: l.action_type || 'SYSTEM',
+    message: l.message,
+  };
+}
+
+// ==========================================
+// 1. Hospital & Stations (ตารางเดิมของเพื่อน — อ่านอย่างเดียว ไม่แก้ไข)
+//    หมายเหตุ: ไม่ยุ่งกับตาราง station_credential
+// ==========================================
+
+export async function getSupabaseHospitals() {
+  if (!supabase) return { data: null, error: null };
+  try {
+    const { data, error } = await supabase
+      .from('hospital')
+      .select('hospital_id, hospital_name, address, phone')
+      .order('hospital_id', { ascending: true });
+
+    if (error) {
+      console.error('Supabase hospital fetch error:', error);
+      return { data: null, error };
+    }
+    return { data: data || [], error: null };
+  } catch (err) {
+    console.error('Error fetching hospital:', err);
+    return { data: null, error: err };
+  }
+}
+
+export async function getSupabaseStations() {
+  if (!supabase) return { data: null, error: null };
+  try {
+    const { data, error } = await supabase
+      .from('station')
+      .select('station_id, hospital_id, station_name, device_type, device_code, firmware_version, last_seen')
+      .order('station_id', { ascending: true });
+
+    if (error) {
+      console.error('Supabase station fetch error:', error);
+      return { data: null, error };
+    }
+    return { data: data || [], error: null };
+  } catch (err) {
+    console.error('Error fetching station:', err);
+    return { data: null, error: err };
+  }
+}
+
+// เพิ่มสถานีใหม่ใน public.station (admin / superadmin — ไม่แตะ station_credential)
+export async function insertSupabaseStation({
+  hospitalId = 1,
+  stationName,
+  deviceType = 'pre',
+  deviceCode,
+  firmwareVersion = null,
+}) {
+  if (!supabase) return { data: null, error: new Error('Supabase is not configured') };
+  try {
+    const cleanFirmware = String(firmwareVersion ?? '').trim();
+    const payload = {
+      hospital_id: Number(hospitalId) || 1,
+      station_name: String(stationName || '').trim(),
+      device_type: deviceType === 'post' ? 'post' : 'pre',
+      device_code: String(deviceCode || '').trim(),
+      firmware_version: cleanFirmware || null,
+    };
+
+    const { data, error } = await supabase
+      .from('station')
+      .insert([payload])
+      .select('station_id, hospital_id, station_name, device_type, device_code, firmware_version, last_seen');
+
+    if (error) {
+      console.error('Supabase station insert error:', error);
+      return { data: null, error };
+    }
+    return { data: data?.[0] || null, error: null };
+  } catch (err) {
+    console.error('Error inserting station:', err);
+    return { data: null, error: err };
+  }
+}
+
+// แก้ไขข้อมูลสถานีใน public.station (admin / superadmin)
+export async function updateSupabaseStation(stationId, updated = {}) {
+  if (!supabase || !stationId) return { data: null, error: new Error('Invalid station') };
+  try {
+    const payload = {};
+    if (updated.stationName !== undefined) {
+      payload.station_name = String(updated.stationName || '').trim();
+    }
+    if (updated.deviceType !== undefined) {
+      payload.device_type = updated.deviceType === 'post' ? 'post' : 'pre';
+    }
+    if (updated.deviceCode !== undefined) {
+      payload.device_code = String(updated.deviceCode || '').trim();
+    }
+    if (updated.hospitalId !== undefined) {
+      payload.hospital_id = Number(updated.hospitalId) || 1;
+    }
+    if (updated.firmwareVersion !== undefined) {
+      const cleanFirmware = String(updated.firmwareVersion ?? '').trim();
+      payload.firmware_version = cleanFirmware || null;
+    }
+
+    const { data, error } = await supabase
+      .from('station')
+      .update(payload)
+      .eq('station_id', stationId)
+      .select('station_id, hospital_id, station_name, device_type, device_code, firmware_version, last_seen');
+
+    if (error) {
+      console.error('Supabase station update error:', error);
+      return { data: null, error };
+    }
+    if (!data || data.length === 0) {
+      return { data: null, error: { code: '42501', message: 'Permission denied' } };
+    }
+    return { data: data[0], error: null };
+  } catch (err) {
+    console.error('Error updating station:', err);
+    return { data: null, error: err };
+  }
+}
+
+// ลบสถานีใน public.station (admin / superadmin — จะถูกบล็อกหากมี FK ผูกอยู่กับ measurement_data)
+export async function deleteSupabaseStation(stationId) {
+  if (!supabase || !stationId) return { ok: false, error: new Error('Invalid station') };
+  try {
+    const { data, error } = await supabase
+      .from('station')
+      .delete()
+      .eq('station_id', stationId)
+      .select('station_id');
+
+    if (error) {
+      console.error('Supabase station delete error:', error);
+      return { ok: false, error };
+    }
+    if (!data || data.length === 0) {
+      return { ok: false, error: { code: '42501', message: 'Permission denied' } };
+    }
+    return { ok: true, error: null };
+  } catch (err) {
+    console.error('Error deleting station:', err);
+    return { ok: false, error: err };
+  }
+}
+
+export function mapStationsToDevices(stations, hospitals = []) {
+  const hospitalMap = {};
+  for (const h of hospitals) {
+    hospitalMap[h.hospital_id] = h.hospital_name;
+  }
+
+  return (stations || []).map((s) => {
+    const fw = s.firmware_version ? ` (v${s.firmware_version})` : '';
+    return {
+      id: `station-${s.station_id}`,
+      stationId: s.station_id,
+      hospitalId: s.hospital_id,
+      name: s.station_name || `Station #${s.station_id}`,
+      deviceCode: s.device_code || '-',
+      firmwareVersion: s.firmware_version || null,
+      responsible: `${s.device_code || s.device_type || 'Sensor'}${fw}`,
+      loc: hospitalMap[s.hospital_id] || config.hospitalName,
+      status: deriveStationStatus(s.last_seen),
+      deviceType: s.device_type,
+      mode: resolveStationMode(s),
+      isTest: isTestStation(s),
+      lastSeen: s.last_seen,
+      fromSupabase: true,
+    };
+  });
+}
+
+// ==========================================
+// 2. Sensor Measurements (ตาราง measurement_data — อ่านอย่างเดียว + Realtime)
+// ==========================================
+
+export async function getSupabaseMeasurements(limit = 100, stationMap = {}, options = {}) {
+  if (!supabase) return { data: null, error: null };
+  try {
+    let query = supabase
+      .from('measurement_data')
+      .select('record_id, station_id, measured_at, ph_value, do_value')
+      .order('measured_at', { ascending: false })
+      .limit(limit);
+
+    if (options.startIso) {
+      query = query.gte('measured_at', options.startIso);
+    }
+    if (options.endIso) {
+      query = query.lte('measured_at', options.endIso);
+    }
+
+    const { data, error } = await query;
+
+    if (error) {
+      console.error('Supabase measurement_data fetch error:', error);
+      return { data: null, error };
+    }
+
+    return {
+      data: (data || []).map((r) => formatMeasurementDataRow(r, stationMap)),
+      error: null,
+    };
+  } catch (err) {
+    console.error('Error fetching measurement_data from Supabase:', err);
+    return { data: null, error: err };
+  }
+}
+
+export function subscribeToSupabaseMeasurements(onNewRecord, getStationMap) {
+  if (!supabase) return () => {};
+
+  const channel = supabase
+    .channel('realtime:measurement_data')
+    .on(
+      'postgres_changes',
+      { event: 'INSERT', schema: 'public', table: 'measurement_data' },
+      (payload) => {
+        const r = payload.new;
+        if (!r) return;
+        const stationMap = typeof getStationMap === 'function' ? getStationMap() : {};
+        onNewRecord(formatMeasurementDataRow(r, stationMap));
+      }
+    )
+    .subscribe();
+
+  return () => {
+    supabase.removeChannel(channel);
+  };
+}
+
+// ==========================================
+// 3. Manual Measurements (ตารางใหม่ manual_measurements — อ่าน/เขียน + Realtime)
+// ==========================================
+
+export async function getSupabaseManualMeasurements(limit = 100, options = {}) {
+  if (!supabase) return { data: null, error: null };
+  try {
+    let query = supabase
+      .from('manual_measurements')
+      .select('*')
+      .order('measured_at', { ascending: false })
+      .limit(limit);
+
+    if (options.startIso) {
+      query = query.gte('measured_at', options.startIso);
+    }
+    if (options.endIso) {
+      query = query.lte('measured_at', options.endIso);
+    }
+
+    const { data, error } = await query;
+
+    if (error) {
+      console.error('Supabase manual_measurements fetch error:', error);
+      return { data: null, error };
+    }
+    return { data: (data || []).map(formatManualMeasurementRow), error: null };
+  } catch (err) {
+    console.error('Error fetching manual_measurements:', err);
+    return { data: null, error: err };
+  }
+}
+
+export async function insertSupabaseManualMeasurement(record, meta = {}) {
+  if (!supabase) return null;
+  try {
+    const isBefore = record.mode === 'before' || record.mode === 'pre';
+    const payload = {
+      hospital_id: meta.hospitalId ?? 1,
+      station_id: meta.stationId ?? null,
+      mode: isBefore ? 'pre' : 'post',
+      measured_at: record.timestamp || new Date().toISOString(),
+      ph: isBefore ? toNullableNumber(record.postPh) : toNullableNumber(record.ph),
+      do_value: isBefore ? toNullableNumber(record.postDo) : toNullableNumber(record.do),
+      ss: isBefore ? toNullableNumber(record.postSs) : toNullableNumber(record.ss),
+      nitrite: isBefore ? toNullableNumber(record.postNitrite) : toNullableNumber(record.nitrite),
+      nitrate: isBefore ? toNullableNumber(record.postNitrate) : toNullableNumber(record.nitrate),
+      phosphate: isBefore ? toNullableNumber(record.postPhosphate) : toNullableNumber(record.phosphate),
+      level_in: isBefore ? toNullableNumber(record.postLevelIn) : toNullableNumber(record.levelIn),
+      level_out: isBefore ? toNullableNumber(record.postLevelOut) : toNullableNumber(record.levelOut),
+      recorded_by: meta.recordedBy || null,
+      note: meta.note || null,
+    };
+
+    const { data, error } = await supabase
+      .from('manual_measurements')
+      .insert([payload])
+      .select();
+
+    if (error) {
+      console.error('Supabase manual_measurements insert error:', error);
+      return null;
+    }
+    return data?.[0] ? formatManualMeasurementRow(data[0]) : null;
+  } catch (err) {
+    console.error('Error inserting manual_measurements:', err);
+    return null;
+  }
+}
+
+export async function updateSupabaseManualMeasurement(dbId, record) {
+  if (!supabase || !dbId) return null;
+  try {
+    const isBefore = record.mode === 'before' || record.mode === 'pre';
+    const payload = {
+      mode: isBefore ? 'pre' : 'post',
+      ph: isBefore ? toNullableNumber(record.postPh) : toNullableNumber(record.ph),
+      do_value: isBefore ? toNullableNumber(record.postDo) : toNullableNumber(record.do),
+      ss: isBefore ? toNullableNumber(record.postSs) : toNullableNumber(record.ss),
+      nitrite: isBefore ? toNullableNumber(record.postNitrite) : toNullableNumber(record.nitrite),
+      nitrate: isBefore ? toNullableNumber(record.postNitrate) : toNullableNumber(record.nitrate),
+      phosphate: isBefore ? toNullableNumber(record.postPhosphate) : toNullableNumber(record.phosphate),
+      level_in: isBefore ? toNullableNumber(record.postLevelIn) : toNullableNumber(record.levelIn),
+      level_out: isBefore ? toNullableNumber(record.postLevelOut) : toNullableNumber(record.levelOut),
+    };
+    if (record.timestamp) {
+      payload.measured_at = record.timestamp;
+    }
+
+    const { data, error } = await supabase
+      .from('manual_measurements')
+      .update(payload)
+      .eq('id', dbId)
+      .select();
+
+    if (error) {
+      console.error('Supabase manual_measurements update error:', error);
+      return null;
+    }
+    return data?.[0] ? formatManualMeasurementRow(data[0]) : null;
+  } catch (err) {
+    console.error('Error updating manual_measurements:', err);
+    return null;
+  }
+}
+
+export async function deleteSupabaseManualMeasurement(dbId) {
+  if (!supabase || !dbId) return false;
+  try {
+    const { error } = await supabase
+      .from('manual_measurements')
+      .delete()
+      .eq('id', dbId);
+
+    if (error) {
+      console.error('Supabase manual_measurements delete error:', error);
+      return false;
+    }
+    return true;
+  } catch (err) {
+    console.error('Error deleting manual_measurements:', err);
+    return false;
+  }
+}
+
+export function subscribeToSupabaseManualMeasurements(handlers) {
+  if (!supabase) return () => {};
+
+  const onInsert = typeof handlers === 'function' ? handlers : handlers?.onInsert;
+  const onUpdate = typeof handlers === 'object' ? handlers?.onUpdate : null;
+  const onDelete = typeof handlers === 'object' ? handlers?.onDelete : null;
+
+  const channel = supabase
+    .channel('realtime:manual_measurements')
+    .on(
+      'postgres_changes',
+      { event: 'INSERT', schema: 'public', table: 'manual_measurements' },
+      (payload) => {
+        if (payload.new && onInsert) onInsert(formatManualMeasurementRow(payload.new));
+      }
+    )
+    .on(
+      'postgres_changes',
+      { event: 'UPDATE', schema: 'public', table: 'manual_measurements' },
+      (payload) => {
+        if (payload.new && onUpdate) onUpdate(formatManualMeasurementRow(payload.new));
+      }
+    )
+    .on(
+      'postgres_changes',
+      { event: 'DELETE', schema: 'public', table: 'manual_measurements' },
+      (payload) => {
+        if (payload.old?.id != null && onDelete) onDelete(`manual-${payload.old.id}`);
+      }
+    )
+    .subscribe();
+
+  return () => {
+    supabase.removeChannel(channel);
+  };
+}
+
+// ==========================================
+// 4. User Profiles (ตารางใหม่ user_profiles — อ่าน/เขียน)
+// ==========================================
+
+export async function getSupabaseUserProfiles(hospitalMap = {}) {
+  if (!supabase) return { data: null, error: null };
+  try {
+    const { data, error } = await supabase
+      .from('user_profiles')
+      .select('*')
+      .order('user_id', { ascending: true });
+
+    if (error) {
+      console.error('Supabase user_profiles fetch error:', error);
+      return { data: null, error };
+    }
+    const formatted = (data || []).map((u) => formatUserProfileRow(u, hospitalMap));
+    return {
+      data: {
+        users: formatted.filter((u) => u.status === 'approved'),
+        pendingUsers: formatted.filter((u) => u.status === 'pending'),
+      },
+      error: null,
+    };
+  } catch (err) {
+    console.error('Error fetching user_profiles:', err);
+    return { data: null, error: err };
+  }
+}
+
+export async function insertSupabaseUserProfile(user, hospitalMap = {}) {
+  if (!supabase) return { data: null, error: new Error('Supabase is not configured') };
+  try {
+    const payload = {
+      hospital_id: user.hospitalId ?? 1,
+      full_name: user.name,
+      email: user.email,
+      role: user.role || 'user',
+      status: user.status || 'approved',
+    };
+    const { data, error } = await supabase.from('user_profiles').insert([payload]).select();
+    if (error) {
+      console.error('Supabase user_profiles insert error:', error);
+      return { data: null, error };
+    }
+    if (!data || data.length === 0) {
+      return { data: null, error: { code: '42501', message: 'Permission denied' } };
+    }
+    return { data: formatUserProfileRow(data[0], hospitalMap), error: null };
+  } catch (err) {
+    console.error('Error inserting user_profiles:', err);
+    return { data: null, error: err };
+  }
+}
+
+export async function updateSupabaseUserProfile(userId, updated, hospitalMap = {}) {
+  if (!supabase) return { data: null, error: new Error('Supabase is not configured') };
+  try {
+    const payload = {};
+    if (updated.name !== undefined) payload.full_name = updated.name;
+    if (updated.email !== undefined) payload.email = updated.email;
+    if (updated.role !== undefined) payload.role = updated.role;
+    if (updated.status !== undefined) payload.status = updated.status;
+    if (updated.hospitalId !== undefined) payload.hospital_id = updated.hospitalId;
+
+    const { data, error } = await supabase
+      .from('user_profiles')
+      .update(payload)
+      .eq('user_id', userId)
+      .select();
+
+    if (error) {
+      console.error('Supabase user_profiles update error:', error);
+      return { data: null, error };
+    }
+    if (!data || data.length === 0) {
+      return { data: null, error: { code: '42501', message: 'Permission denied' } };
+    }
+    return { data: formatUserProfileRow(data[0], hospitalMap), error: null };
+  } catch (err) {
+    console.error('Error updating user_profiles:', err);
+    return { data: null, error: err };
+  }
+}
+
+export async function deleteSupabaseUserProfile(userId) {
+  if (!supabase) return { ok: false, error: new Error('Supabase is not configured') };
+  try {
+    const { data, error } = await supabase
+      .from('user_profiles')
+      .delete()
+      .eq('user_id', userId)
+      .select('user_id');
+
+    if (error) {
+      console.error('Supabase user_profiles delete error:', error);
+      return { ok: false, error };
+    }
+    if (!data || data.length === 0) {
+      return { ok: false, error: { code: '42501', message: 'Permission denied' } };
+    }
+    return { ok: true, error: null };
+  } catch (err) {
+    console.error('Error deleting user_profiles:', err);
+    return { ok: false, error: err };
+  }
+}
+
+// ==========================================
+// 5. System Logs (ตารางใหม่ system_logs — อ่าน/เขียน)
+// ==========================================
+
+export async function getSupabaseLogs(limit = 100) {
+  if (!supabase) return { data: null, error: null };
+  try {
+    const { data, error } = await supabase
+      .from('system_logs')
+      .select('*')
+      .order('created_at', { ascending: false })
+      .limit(limit);
+
+    if (error) {
+      console.error('Supabase system_logs fetch error:', error);
+      return { data: null, error };
+    }
+    return { data: (data || []).map(formatSystemLogRow), error: null };
+  } catch (err) {
+    console.error('Error fetching system_logs:', err);
+    return { data: null, error: err };
+  }
+}
+
+export async function insertSupabaseLog(log) {
+  if (!supabase) return null;
+  try {
+    const payload = {
+      hospital_id: log.hospitalId ?? 1,
+      actor_email: log.actorEmail || null,
+      action_type: log.type || 'SYSTEM',
+      message: log.message,
+    };
+    const { data, error } = await supabase.from('system_logs').insert([payload]).select();
+    if (error) throw error;
+    return data?.[0] ? formatSystemLogRow(data[0]) : null;
+  } catch (err) {
+    console.error('Error inserting system_logs:', err);
+    return null;
+  }
+}
+
+// ==========================================
+// 6. Supabase Authentication (Login / Sign Up / Reset Password / Session)
+// ==========================================
+
+export async function getSupabaseSession() {
+  if (!supabase) return { session: null, error: null };
+  try {
+    const { data, error } = await supabase.auth.getSession();
+    return { session: data?.session || null, error };
+  } catch (err) {
+    console.error('Error getting Supabase session:', err);
+    return { session: null, error: err };
+  }
+}
+
+export function onSupabaseAuthStateChange(callback) {
+  if (!supabase) return () => {};
+  const { data } = supabase.auth.onAuthStateChange((event, session) => {
+    callback(event, session);
+  });
+  return () => {
+    data?.subscription?.unsubscribe();
+  };
+}
+
+export async function signInWithSupabase(email, password) {
+  if (!supabase) return { data: null, error: new Error('Supabase is not configured') };
+  try {
+    const { data, error } = await supabase.auth.signInWithPassword({
+      email: email.trim().toLowerCase(),
+      password,
+    });
+    return { data, error };
+  } catch (err) {
+    return { data: null, error: err };
+  }
+}
+
+export async function signUpWithSupabase({ fullName, email, password, hospitalId = 1 }) {
+  if (!supabase) return { data: null, error: new Error('Supabase is not configured') };
+  try {
+    const redirectUrl = typeof window !== 'undefined' ? window.location.origin : undefined;
+    const { data, error } = await supabase.auth.signUp({
+      email: email.trim().toLowerCase(),
+      password,
+      options: {
+        data: {
+          full_name: fullName.trim(),
+          hospital_id: hospitalId,
+        },
+        emailRedirectTo: redirectUrl,
+      },
+    });
+    return { data, error };
+  } catch (err) {
+    return { data: null, error: err };
+  }
+}
+
+export async function signOutFromSupabase() {
+  if (!supabase) return { error: null };
+  try {
+    const { error } = await supabase.auth.signOut();
+    return { error };
+  } catch (err) {
+    return { error: err };
+  }
+}
+
+export async function sendSupabasePasswordReset(email) {
+  if (!supabase) return { error: new Error('Supabase is not configured') };
+  try {
+    const redirectUrl = typeof window !== 'undefined' ? window.location.origin : undefined;
+    const { error } = await supabase.auth.resetPasswordForEmail(email.trim().toLowerCase(), {
+      redirectTo: redirectUrl,
+    });
+    return { error };
+  } catch (err) {
+    return { error: err };
+  }
+}
+
+export async function updateSupabasePassword(newPassword) {
+  if (!supabase) return { data: null, error: new Error('Supabase is not configured') };
+  try {
+    const { data, error } = await supabase.auth.updateUser({ password: newPassword });
+    return { data, error };
+  } catch (err) {
+    return { data: null, error: err };
+  }
+}
+
+export async function getSupabaseMyProfile(authUser, hospitalMap = {}) {
+  if (!supabase || !authUser) return { profile: null, error: null };
+  try {
+    const authEmail = String(authUser.email || '').trim().toLowerCase();
+
+    // 1. ค้นหาจาก auth_user_id ที่ตรงกับบัญชีนี้จริง ๆ เท่านั้น
+    const byAuthId = await supabase
+      .from('user_profiles')
+      .select('*')
+      .eq('auth_user_id', authUser.id)
+      .maybeSingle();
+
+    if (byAuthId.error) {
+      return { profile: null, error: byAuthId.error };
+    }
+    if (byAuthId.data) {
+      return { profile: formatUserProfileRow(byAuthId.data, hospitalMap), error: null };
+    }
+
+    // 2. กรณีบัญชียังไม่ถูกผูก auth_user_id ให้ค้นหาจาก email ที่ตรงกันเป๊ะและยังไม่มี auth_user_id เท่านั้น
+    if (authEmail) {
+      const byEmail = await supabase
+        .from('user_profiles')
+        .select('*')
+        .ilike('email', authEmail)
+        .is('auth_user_id', null)
+        .maybeSingle();
+
+      if (byEmail.error) {
+        return { profile: null, error: byEmail.error };
+      }
+      if (byEmail.data) {
+        return { profile: formatUserProfileRow(byEmail.data, hospitalMap), error: null };
+      }
+    }
+
+    return { profile: null, error: null };
+  } catch (err) {
+    console.error('Error loading user profile:', err);
+    return { profile: null, error: err };
+  }
+}

@@ -1,0 +1,1512 @@
+import React, { createContext, useContext, useState, useEffect, useRef, useCallback, useMemo } from 'react';
+import { translations } from '../i18n/translations';
+import { generateInitialHistory } from '../utils/calculations';
+import { config } from '../config';
+import {
+  getSupabaseHospitals,
+  getSupabaseStations,
+  insertSupabaseStation,
+  updateSupabaseStation,
+  deleteSupabaseStation,
+  mapStationsToDevices,
+  resolveStationMode,
+  isTestStation,
+  getSupabaseMeasurements,
+  subscribeToSupabaseMeasurements,
+  getSupabaseManualMeasurements,
+  insertSupabaseManualMeasurement,
+  updateSupabaseManualMeasurement,
+  deleteSupabaseManualMeasurement,
+  subscribeToSupabaseManualMeasurements,
+  getSupabaseUserProfiles,
+  insertSupabaseUserProfile,
+  updateSupabaseUserProfile,
+  deleteSupabaseUserProfile,
+  getSupabaseLogs,
+  insertSupabaseLog,
+  getSupabaseSession,
+  onSupabaseAuthStateChange,
+  signInWithSupabase,
+  signUpWithSupabase,
+  signOutFromSupabase,
+  sendSupabasePasswordReset,
+  updateSupabasePassword,
+  getSupabaseMyProfile,
+} from '../services/supabaseClient';
+
+const AppContext = createContext(null);
+
+function escapeHtml(value) {
+  return String(value ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+function mapSupabaseAuthError(error) {
+  const msg = String(error?.message || '').toLowerCase();
+  if (msg.includes('invalid login credentials')) return 'invalid_credentials';
+  if (msg.includes('email not confirmed')) return 'email_not_confirmed';
+  if (msg.includes('user already registered') || msg.includes('already been registered')) {
+    return 'email_already_registered';
+  }
+  if (msg.includes('rate limit') || msg.includes('too many requests') || error?.status === 429) {
+    return 'rate_limited';
+  }
+  if (msg.includes('password') && (msg.includes('6') || msg.includes('short') || msg.includes('weak'))) {
+    return 'weak_password';
+  }
+  if (msg.includes('invalid email') || msg.includes('unable to validate email')) {
+    return 'invalid_email';
+  }
+  return error?.message || 'auth_failed';
+}
+
+const DEFAULT_DEVICES = [
+  { id: 1, name: 'Main Pump House', responsible: 'Somchai Jaidee', status: 'active', loc: 'Bangkok Hospital' },
+  { id: 2, name: 'Treatment Tank B', responsible: 'Somsri Rakdee', status: 'active', loc: 'Siriraj Hospital' },
+  { id: 3, name: 'Outlet Sensor', responsible: 'John Doe', status: 'maintenance', loc: 'Chula Hospital' },
+];
+
+const DEFAULT_USERS = [
+  { id: 1, name: 'System Super Admin', email: 'admin@hydro.com', role: 'superadmin', hospitalId: 1, hospital: 'pranangklao' },
+  { id: 2, name: 'Somsri Operation', email: 'somsri@hydro.com', role: 'user', hospitalId: 1, hospital: 'pranangklao' },
+  { id: 3, name: 'Engineer Team', email: 'eng@hydro.com', role: 'user', hospitalId: 1, hospital: 'pranangklao' },
+];
+
+const DEFAULT_PENDING = [
+  {
+    id: 101,
+    name: 'Narin Operator',
+    email: 'narin.signup@hydro.com',
+    hospital: 'pranangklao',
+    requestedAt: new Date(Date.now() - 2 * 60 * 60 * 1000).toISOString(),
+  },
+  {
+    id: 102,
+    name: 'Lalita Lab Team',
+    email: 'lalita.signup@hydro.com',
+    hospital: 'pranangklao',
+    requestedAt: new Date(Date.now() - 5 * 60 * 60 * 1000).toISOString(),
+  },
+];
+
+const DEFAULT_LOGS = [
+  {
+    id: 'local-log-1',
+    timestamp: new Date(Date.now() - 45 * 60 * 1000).toISOString(),
+    type: 'SYSTEM',
+    message: 'HydroMonitor system initialized.',
+  },
+];
+
+export function AppProvider({ children }) {
+  // Language & Theme
+  const [language, setLanguage] = useState(
+    () => localStorage.getItem('lang') || config.defaultLang || 'th'
+  );
+  const [theme, setTheme] = useState(() => localStorage.getItem('theme') || 'dark');
+
+  // Auth state: in live mode, always verified from Supabase Auth JWT session (never trusted from localStorage)
+  const [user, setUser] = useState(() => {
+    if (!config.isMockEnabled) return null;
+    try {
+      const saved = localStorage.getItem('hydroUser');
+      return saved ? JSON.parse(saved) : null;
+    } catch {
+      return null;
+    }
+  });
+  const [authSession, setAuthSession] = useState(null);
+  const [authLoading, setAuthLoading] = useState(() => !config.isMockEnabled);
+  const [isPasswordRecovery, setIsPasswordRecovery] = useState(false);
+  const [authNotice, setAuthNotice] = useState('');
+
+  // Navigation
+  const [currentView, setCurrentView] = useState('dashboard');
+  const [isSidebarOpen, setIsSidebarOpen] = useState(false);
+
+  // Supabase metadata & refs
+  const [hospitals, setHospitals] = useState([
+    { hospital_id: 1, hospital_name: config.hospitalName },
+  ]);
+  const [hospitalName, setHospitalName] = useState(config.hospitalName);
+  const [supabaseError, setSupabaseError] = useState(null);
+  const [isRefreshing, setIsRefreshing] = useState(false);
+  const [lastRefreshedAt, setLastRefreshedAt] = useState(null);
+  const stationMapRef = useRef({});
+  const hospitalMapRef = useRef({});
+  const usersFetchPromiseRef = useRef(null);
+  const recentManualIdsRef = useRef(new Set());
+  const skipNextSessionVerifyRef = useRef(false);
+  const isSigningUpRef = useRef(false);
+  const userRef = useRef(user);
+  const languageRef = useRef(language);
+  useEffect(() => {
+    userRef.current = user;
+  }, [user]);
+  useEffect(() => {
+    languageRef.current = language;
+  }, [language]);
+
+  // History & Analysis
+  const [historyViewMode, setHistoryViewMode] = useState('daily');
+
+  // Real sensor readings from friend's `measurement_data` (read-only)
+  const [sensorHistory, setSensorHistory] = useState([]);
+
+  // Manual readings from `manual_measurements` (live mode) or mock history (mock mode)
+  const [manualHistory, setManualHistory] = useState(() => {
+    if (!config.isMockEnabled) return [];
+    try {
+      const saved = localStorage.getItem('historyData');
+      if (saved) {
+        const parsed = JSON.parse(saved);
+        if (Array.isArray(parsed) && parsed.length > 0) return parsed;
+      }
+      return generateInitialHistory();
+    } catch {
+      return generateInitialHistory();
+    }
+  });
+
+  // Combined history data sorted newest-first
+  const historyData = useMemo(() => {
+    if (config.isMockEnabled) return manualHistory;
+    if (manualHistory.length === 0) return sensorHistory;
+    if (sensorHistory.length === 0) return manualHistory;
+    return [...sensorHistory, ...manualHistory].sort(
+      (a, b) => (Date.parse(b?.timestamp) || 0) - (Date.parse(a?.timestamp) || 0)
+    );
+  }, [sensorHistory, manualHistory]);
+
+  // System Logs (`system_logs` in Supabase mode, localStorage in mock mode)
+  const [logs, setLogs] = useState(() => {
+    if (!config.isMockEnabled) return [];
+    try {
+      const parsed = JSON.parse(localStorage.getItem('systemLogs') || '[]');
+      if (Array.isArray(parsed) && parsed.length > 0) return parsed;
+    } catch { }
+    return DEFAULT_LOGS;
+  });
+
+  // Devices (read-only from friend's `station` table in live mode)
+  const [devices, setDevices] = useState(() => {
+    if (!config.isMockEnabled) return [];
+    try {
+      const saved = localStorage.getItem('hydroDevices');
+      if (saved) {
+        const parsed = JSON.parse(saved);
+        if (Array.isArray(parsed)) return parsed;
+      }
+      return DEFAULT_DEVICES;
+    } catch {
+      return DEFAULT_DEVICES;
+    }
+  });
+
+  // Users (`user_profiles` in Supabase mode, localStorage in mock mode)
+  const [users, setUsers] = useState(() => {
+    if (!config.isMockEnabled) return [];
+    try {
+      const saved = localStorage.getItem('hydroUsers');
+      if (saved) {
+        const parsed = JSON.parse(saved);
+        if (Array.isArray(parsed) && parsed.length > 0) return parsed;
+      }
+      return DEFAULT_USERS;
+    } catch {
+      return DEFAULT_USERS;
+    }
+  });
+
+  // Pending signup requests (`user_profiles` with status='pending' in Supabase mode)
+  const [pendingUsers, setPendingUsers] = useState(() => {
+    if (!config.isMockEnabled) return [];
+    try {
+      const saved = localStorage.getItem('hydroPendingUsers');
+      if (saved) {
+        const parsed = JSON.parse(saved);
+        if (Array.isArray(parsed)) return parsed;
+      }
+      return DEFAULT_PENDING;
+    } catch {
+      return DEFAULT_PENDING;
+    }
+  });
+
+  const isAuthenticated = !!user && !isPasswordRecovery;
+  const isSuperAdmin = user?.role === 'superadmin';
+  const isAdmin = user?.role === 'admin' || user?.role === 'superadmin';
+  const isViewer = user?.role === 'viewer';
+
+  // Document title & preferences sync
+  useEffect(() => {
+    if (config.appTitle) {
+      document.title = config.appTitle;
+    }
+  }, []);
+
+  useEffect(() => {
+    localStorage.setItem('lang', language);
+    document.documentElement.lang = language;
+  }, [language]);
+
+  useEffect(() => {
+    localStorage.setItem('theme', theme);
+    document.documentElement.setAttribute('data-theme', theme);
+  }, [theme]);
+
+  // Persist user/data to localStorage ONLY in mock mode
+  useEffect(() => {
+    if (!config.isMockEnabled) {
+      localStorage.removeItem('hydroUser');
+      return;
+    }
+    if (user) {
+      localStorage.setItem('hydroUser', JSON.stringify(user));
+    } else {
+      localStorage.removeItem('hydroUser');
+    }
+  }, [user]);
+
+  useEffect(() => {
+    if (config.isMockEnabled) localStorage.setItem('systemLogs', JSON.stringify(logs));
+  }, [logs]);
+
+  useEffect(() => {
+    if (config.isMockEnabled) localStorage.setItem('historyData', JSON.stringify(manualHistory));
+  }, [manualHistory]);
+
+  useEffect(() => {
+    if (config.isMockEnabled) localStorage.setItem('hydroDevices', JSON.stringify(devices));
+  }, [devices]);
+
+  useEffect(() => {
+    if (config.isMockEnabled) localStorage.setItem('hydroUsers', JSON.stringify(users));
+  }, [users]);
+
+  useEffect(() => {
+    if (config.isMockEnabled) localStorage.setItem('hydroPendingUsers', JSON.stringify(pendingUsers));
+  }, [pendingUsers]);
+
+  // Memoized translation & UI toggles
+  const t = useCallback(
+    (key) => translations[language]?.[key] || translations.en?.[key] || key,
+    [language]
+  );
+
+  const toggleLanguage = useCallback(() => {
+    setLanguage((prev) => (prev === 'th' ? 'en' : 'th'));
+  }, []);
+
+  const toggleTheme = useCallback(() => {
+    setTheme((prev) => (prev === 'dark' ? 'light' : 'dark'));
+  }, []);
+
+  const toggleSidebar = useCallback(() => {
+    setIsSidebarOpen((prev) => !prev);
+  }, []);
+
+  const addLog = useCallback(async (message, type = 'SYSTEM', persistToDb = true, actorOverride = null) => {
+    const tempId = `local-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+    const actorEmail = actorOverride || userRef.current?.email || null;
+    const newLog = {
+      id: tempId,
+      timestamp: new Date().toISOString(),
+      type,
+      message,
+      actorEmail,
+    };
+    setLogs((prev) => [newLog, ...prev.slice(0, 199)]);
+
+    if (!config.isMockEnabled && persistToDb) {
+      const saved = await insertSupabaseLog({
+        hospitalId: userRef.current?.hospitalId ?? 1,
+        actorEmail,
+        type,
+        message,
+      });
+      if (saved?.id) {
+        setLogs((prev) => prev.map((item) => (item.id === tempId ? saved : item)));
+      }
+    }
+  }, []);
+
+  const fetchUserDirectory = useCallback(async () => {
+    if (usersFetchPromiseRef.current) return usersFetchPromiseRef.current;
+    usersFetchPromiseRef.current = getSupabaseUserProfiles(hospitalMapRef.current).finally(() => {
+      usersFetchPromiseRef.current = null;
+    });
+    return usersFetchPromiseRef.current;
+  }, []);
+
+  // 1. Initialize & subscribe to real Supabase Auth session (synchronous state updates only to avoid lock deadlocks)
+  useEffect(() => {
+    if (config.isMockEnabled) {
+      setAuthLoading(false);
+      return;
+    }
+
+    let cancelled = false;
+
+    const initAuth = async () => {
+      const { session } = await getSupabaseSession();
+      if (cancelled) return;
+      setAuthSession(session);
+      if (!session?.user) {
+        setAuthLoading(false);
+      }
+    };
+
+    initAuth();
+
+    const unsubscribe = onSupabaseAuthStateChange((event, session) => {
+      if (cancelled) return;
+      if (event === 'PASSWORD_RECOVERY') {
+        setIsPasswordRecovery(true);
+        setAuthSession(session);
+        setAuthLoading(false);
+        return;
+      }
+      if (event === 'SIGNED_OUT') {
+        setIsPasswordRecovery(false);
+        setAuthSession(null);
+        setUser(null);
+        setSensorHistory([]);
+        setManualHistory([]);
+        setDevices([]);
+        setUsers([]);
+        setPendingUsers([]);
+        setLogs([]);
+        setAuthLoading(false);
+        return;
+      }
+      setAuthSession(session);
+    });
+
+    return () => {
+      cancelled = true;
+      unsubscribe();
+    };
+  }, []);
+
+  // 2. Verify user_profiles approval status whenever authSession changes (runs outside Auth lock)
+  useEffect(() => {
+    if (config.isMockEnabled) return;
+    if (isPasswordRecovery) return;
+
+    if (!authSession?.user) {
+      setUser(null);
+      setAuthLoading(false);
+      return;
+    }
+
+    // Do not race with signUp() while a new account is being registered & signed out
+    if (isSigningUpRef.current) {
+      return;
+    }
+
+    // If login() just verified this user on this tick, skip duplicate fetch
+    if (skipNextSessionVerifyRef.current) {
+      skipNextSessionVerifyRef.current = false;
+      setAuthLoading(false);
+      return;
+    }
+
+    let cancelled = false;
+
+    const verifyProfile = async () => {
+      const { profile, error } = await getSupabaseMyProfile(authSession.user, hospitalMapRef.current);
+      if (cancelled || isSigningUpRef.current) return;
+
+      if (error || !profile) {
+        await signOutFromSupabase();
+        if (!cancelled) {
+          setUser(null);
+          setAuthNotice('profile_not_found');
+          setAuthLoading(false);
+        }
+        return;
+      }
+
+      if (profile.status !== 'approved') {
+        const notice = profile.status === 'rejected' ? 'account_rejected' : 'pending_approval';
+        await signOutFromSupabase();
+        if (!cancelled) {
+          setUser(null);
+          setAuthNotice(notice);
+          setAuthLoading(false);
+        }
+        return;
+      }
+
+      setAuthNotice('');
+      setUser(profile);
+      setAuthLoading(false);
+    };
+
+    verifyProfile();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [authSession, isPasswordRecovery]);
+
+  // Real Supabase Auth Login (or local demo login when VITE_ENABLE_MOCK=true)
+  const login = useCallback(async (email, password) => {
+    const trimmedEmail = email.trim();
+    const emailLower = trimmedEmail.toLowerCase();
+
+    if (!trimmedEmail || !password) {
+      return { ok: false, error: 'fill_all' };
+    }
+
+    setAuthNotice('');
+
+    // Live mode: Real Supabase Auth signInWithPassword + user_profiles verification
+    if (!config.isMockEnabled) {
+      const { data, error } = await signInWithSupabase(emailLower, password);
+      if (error || !data?.user) {
+        return { ok: false, error: mapSupabaseAuthError(error) };
+      }
+
+      const { profile, error: profileErr } = await getSupabaseMyProfile(data.user, hospitalMapRef.current);
+      if (profileErr || !profile) {
+        await signOutFromSupabase();
+        return { ok: false, error: 'profile_not_found' };
+      }
+
+      if (profile.status !== 'approved') {
+        await signOutFromSupabase();
+        return {
+          ok: false,
+          error: profile.status === 'rejected' ? 'account_rejected' : 'pending_approval',
+        };
+      }
+
+      skipNextSessionVerifyRef.current = true;
+      setUser(profile);
+      setCurrentView('dashboard');
+      addLog(`User <strong>${escapeHtml(profile.email)}</strong> logged in.`, 'LOGIN', true, profile.email);
+      return { ok: true };
+    }
+
+    // Mock mode fallback
+    const normalizedEmail = emailLower === 'admin' ? 'admin@hydro.com' : emailLower;
+    if (normalizedEmail === 'admin@hydro.com') {
+      if (password.trim() !== 'admin') {
+        return { ok: false, error: 'invalid_credentials' };
+      }
+      const matchedAdmin = users.find((u) => u.email?.toLowerCase() === 'admin@hydro.com');
+      const adminUser = {
+        id: matchedAdmin?.id ?? 1,
+        name: matchedAdmin?.name || 'System Super Admin',
+        email: matchedAdmin?.email || 'admin@hydro.com',
+        role: matchedAdmin?.role || 'superadmin',
+        hospitalId: matchedAdmin?.hospitalId ?? 1,
+        hospital: matchedAdmin?.hospital || 'pranangklao',
+      };
+      setUser(adminUser);
+      addLog(`User <strong>${escapeHtml(adminUser.email)}</strong> logged in.`, 'LOGIN', false, adminUser.email);
+      setCurrentView('dashboard');
+      return { ok: true };
+    }
+
+    const matchedUser = users.find((u) => u.email?.toLowerCase() === normalizedEmail);
+    if (!matchedUser) {
+      const isPending = pendingUsers.some((p) => p.email?.toLowerCase() === normalizedEmail);
+      return { ok: false, error: isPending ? 'pending_approval' : 'invalid_credentials' };
+    }
+
+    if (normalizedEmail === 'somsri@hydro.com' && password.trim() !== 'user123') {
+      return { ok: false, error: 'invalid_credentials' };
+    }
+
+    const loggedInUser = {
+      id: matchedUser.id,
+      name: matchedUser.name || matchedUser.email,
+      email: matchedUser.email,
+      role: matchedUser.role || 'user',
+      hospitalId: 1,
+      hospital: matchedUser.hospital || 'pranangklao',
+    };
+
+    setUser(loggedInUser);
+    addLog(`User <strong>${escapeHtml(loggedInUser.email)}</strong> logged in.`, 'LOGIN', false, loggedInUser.email);
+    setCurrentView('dashboard');
+    return { ok: true };
+  }, [users, pendingUsers, addLog]);
+
+  // Real Supabase Auth Sign Up (creates pending profile via DB trigger, or links pre-approved email)
+  const signUp = useCallback(async ({ fullName, email, password, hospitalId = 1 }) => {
+    const cleanName = fullName.trim();
+    const cleanEmail = email.trim().toLowerCase();
+
+    if (!cleanName || !cleanEmail || !password) {
+      return { ok: false, error: 'fill_all' };
+    }
+    if (password.length < 6) {
+      return { ok: false, error: 'weak_password' };
+    }
+
+    setAuthNotice('');
+
+    if (!config.isMockEnabled) {
+      isSigningUpRef.current = true;
+      try {
+        const { data, error } = await signUpWithSupabase({
+          fullName: cleanName,
+          email: cleanEmail,
+          password,
+          hospitalId,
+        });
+
+        if (error) {
+          return { ok: false, error: mapSupabaseAuthError(error) };
+        }
+
+        // Supabase returns empty identities array when email already exists (anti-enumeration)
+        if (data?.user && Array.isArray(data.user.identities) && data.user.identities.length === 0) {
+          return { ok: false, error: 'email_already_registered' };
+        }
+
+        // Email confirmation required (mailer_autoconfirm = false)
+        if (!data?.session) {
+          return { ok: true, status: 'confirm_email' };
+        }
+
+        // Check status in user_profiles, then ALWAYS sign out after signup so user never enters straight in
+        const { profile } = await getSupabaseMyProfile(data.user, hospitalMapRef.current);
+        await signOutFromSupabase();
+        setUser(null);
+        setAuthSession(null);
+
+        if (profile && profile.status === 'approved') {
+          return { ok: true, status: 'approved_ready_to_login' };
+        }
+        return { ok: true, status: 'pending_approval' };
+      } finally {
+        isSigningUpRef.current = false;
+      }
+    }
+
+    // Mock mode signup
+    if (
+      users.some((u) => u.email?.toLowerCase() === cleanEmail) ||
+      pendingUsers.some((p) => p.email?.toLowerCase() === cleanEmail)
+    ) {
+      return { ok: false, error: 'email_already_registered' };
+    }
+    const newPending = {
+      id: Date.now(),
+      name: cleanName,
+      email: cleanEmail,
+      hospital: 'pranangklao',
+      requestedAt: new Date().toISOString(),
+    };
+    setPendingUsers((prev) => [...prev, newPending]);
+    return { ok: true, status: 'pending_approval' };
+  }, [users, pendingUsers, addLog]);
+
+  const requestPasswordReset = useCallback(async (email) => {
+    const cleanEmail = email.trim().toLowerCase();
+    if (!cleanEmail) return { ok: false, error: 'fill_all' };
+
+    if (!config.isMockEnabled) {
+      const { error } = await sendSupabasePasswordReset(cleanEmail);
+      if (error) return { ok: false, error: mapSupabaseAuthError(error) };
+    }
+    return { ok: true };
+  }, []);
+
+  const completePasswordReset = useCallback(async (newPassword) => {
+    if (!newPassword || newPassword.length < 6) {
+      return { ok: false, error: 'weak_password' };
+    }
+    if (!config.isMockEnabled) {
+      const { error } = await updateSupabasePassword(newPassword);
+      if (error) return { ok: false, error: mapSupabaseAuthError(error) };
+      if (typeof window !== 'undefined' && window.location.hash) {
+        window.history.replaceState(null, '', window.location.pathname + window.location.search);
+      }
+      setIsPasswordRecovery(false);
+    }
+    return { ok: true };
+  }, []);
+
+  const logout = useCallback(async () => {
+    const currentEmail = userRef.current?.email || 'unknown';
+    // Log BEFORE signOut so the JWT is still valid for RLS insert into system_logs
+    if (!config.isMockEnabled && userRef.current) {
+      await addLog(`User <strong>${escapeHtml(currentEmail)}</strong> logged out.`, 'LOGOUT', true, currentEmail);
+      await signOutFromSupabase();
+    } else {
+      addLog(`User <strong>${escapeHtml(currentEmail)}</strong> logged out.`, 'LOGOUT', false, currentEmail);
+    }
+    setUser(null);
+    setCurrentView('dashboard');
+  }, [addLog]);
+
+  // Add station: Admin & SuperAdmin insert into public.station in live mode (mock mode stays local)
+  const addDevice = useCallback(async (device) => {
+    const cleanName = String(device.name || '').trim();
+    if (!cleanName) return { ok: false, error: 'fill_all' };
+
+    if (!config.isMockEnabled) {
+      if (!isAdmin) {
+        return { ok: false, error: 'permission_denied' };
+      }
+      const cleanCode = String(device.deviceCode || '').trim();
+      if (!cleanCode) return { ok: false, error: 'fill_all' };
+
+      const { data: savedStation, error } = await insertSupabaseStation({
+        hospitalId: Number(device.hospitalId) || 1,
+        stationName: cleanName,
+        deviceType: device.deviceType === 'post' ? 'post' : 'pre',
+        deviceCode: cleanCode,
+        firmwareVersion: device.firmwareVersion ?? null,
+      });
+
+      if (error) {
+        if (error.code === '42501') return { ok: false, error: 'permission_denied' };
+        if (error.code === '23505') return { ok: false, error: 'duplicate_device_code' };
+        return { ok: false, error: 'save_failed' };
+      }
+      if (!savedStation) return { ok: false, error: 'permission_denied' };
+
+      stationMapRef.current = {
+        ...stationMapRef.current,
+        [savedStation.station_id]: savedStation,
+      };
+      const [mapped] = mapStationsToDevices([savedStation], hospitals);
+      setDevices((prev) => [...prev, mapped]);
+      addLog(
+        `${t('log.adminAddedDevice')} <strong>${escapeHtml(savedStation.station_name)}</strong> (${escapeHtml(savedStation.device_code)}).`,
+        'CREATE DEVICE'
+      );
+      return { ok: true, data: mapped };
+    }
+
+    const cleanDevice = {
+      name: cleanName,
+      responsible: String(device.responsible || '').trim(),
+      loc: String(device.loc || '').trim(),
+      status: device.status || 'active',
+    };
+
+    let created = null;
+    setDevices((prev) => {
+      const newId = `local-dev-${Date.now()}`;
+      created = { ...cleanDevice, id: newId };
+      return [...prev, created];
+    });
+    addLog(`${t('log.adminAddedDevice')} <strong>${escapeHtml(cleanDevice.name)}</strong>.`, 'CREATE DEVICE');
+    return { ok: true, data: created };
+  }, [isAdmin, hospitals, addLog, t]);
+
+  const updateDevice = useCallback(async (id, updated) => {
+    const cleanName = String(updated.name || '').trim();
+    if (!cleanName) return { ok: false, error: 'fill_all' };
+
+    // Live mode: Admin & SuperAdmin update all editable station fields in public.station
+    if (!config.isMockEnabled) {
+      if (!isAdmin) return { ok: false, error: 'permission_denied' };
+      const target = devices.find((d) => d.id === id);
+      if (!target?.stationId) return { ok: false, error: 'not_found' };
+
+      const cleanCode = String(updated.deviceCode ?? target.deviceCode ?? '').trim();
+      if (!cleanCode) return { ok: false, error: 'fill_all' };
+
+      const nextDeviceType =
+        updated.deviceType !== undefined
+          ? (updated.deviceType === 'post' ? 'post' : 'pre')
+          : (target.deviceType === 'post' ? 'post' : 'pre');
+      const nextHospitalId =
+        updated.hospitalId !== undefined
+          ? (Number(updated.hospitalId) || 1)
+          : (target.hospitalId ?? 1);
+      const nextFirmware =
+        updated.firmwareVersion !== undefined
+          ? updated.firmwareVersion
+          : (target.firmwareVersion ?? '');
+
+      const { data: savedStation, error } = await updateSupabaseStation(target.stationId, {
+        stationName: cleanName,
+        deviceCode: cleanCode,
+        deviceType: nextDeviceType,
+        hospitalId: nextHospitalId,
+        firmwareVersion: nextFirmware,
+      });
+      if (error) {
+        if (error.code === '42501') return { ok: false, error: 'permission_denied' };
+        if (error.code === '23505') return { ok: false, error: 'duplicate_device_code' };
+        return { ok: false, error: 'save_failed' };
+      }
+      if (!savedStation) {
+        return { ok: false, error: 'permission_denied' };
+      }
+
+      const nextStationMap = {
+        ...stationMapRef.current,
+        [savedStation.station_id]: savedStation,
+      };
+      stationMapRef.current = nextStationMap;
+
+      const [mapped] = mapStationsToDevices([savedStation], hospitals);
+      setDevices((prev) => prev.map((d) => (d.id === id ? mapped : d)));
+
+      const modeChanged = resolveStationMode(savedStation) !== target.mode;
+      if (modeChanged) {
+        const refreshed = await getSupabaseMeasurements(200, nextStationMap);
+        if (refreshed.data !== null) {
+          setSensorHistory(refreshed.data);
+        }
+      } else {
+        const nextIsTest = isTestStation(savedStation);
+        setSensorHistory((prev) =>
+          prev.map((item) =>
+            item.stationId === savedStation.station_id
+              ? {
+                  ...item,
+                  stationName: savedStation.station_name,
+                  deviceCode: savedStation.device_code || '',
+                  isTestStation: nextIsTest,
+                }
+              : item
+          )
+        );
+      }
+
+      addLog(
+        `${t('log.adminUpdatedDevice')} <strong>${escapeHtml(savedStation.station_name)}</strong> (${escapeHtml(savedStation.device_code)}).`,
+        'UPDATE DEVICE'
+      );
+      return { ok: true, data: mapped };
+    }
+
+    const cleanUpdated = {
+      name: cleanName,
+      responsible: String(updated.responsible || '').trim(),
+      loc: String(updated.loc || '').trim(),
+      status: updated.status || 'active',
+    };
+
+    setDevices((prev) => prev.map((d) => (d.id === id ? { ...d, ...cleanUpdated } : d)));
+    addLog(`${t('log.adminUpdatedDevice')} <strong>${escapeHtml(cleanUpdated.name)}</strong>.`, 'UPDATE DEVICE');
+    return { ok: true };
+  }, [isAdmin, devices, hospitals, addLog, t]);
+
+  const deleteDevice = useCallback(async (id) => {
+    const target = devices.find((d) => d.id === id);
+    if (!target) return { ok: false, error: 'not_found' };
+
+    if (!config.isMockEnabled) {
+      if (!isAdmin) return { ok: false, error: 'permission_denied' };
+      if (!target.stationId) return { ok: false, error: 'not_found' };
+
+      const { ok, error } = await deleteSupabaseStation(target.stationId);
+      if (!ok) {
+        if (error?.code === '23503') return { ok: false, error: 'station_in_use' };
+        if (error?.code === '42501') return { ok: false, error: 'permission_denied' };
+        return { ok: false, error: 'delete_failed' };
+      }
+
+      const nextStationMap = { ...stationMapRef.current };
+      delete nextStationMap[target.stationId];
+      stationMapRef.current = nextStationMap;
+
+      setDevices((prev) => prev.filter((d) => d.id !== id));
+      setSensorHistory((prev) => prev.filter((item) => item.stationId !== target.stationId));
+      addLog(
+        `${t('log.adminDeletedDevice')} <strong>${escapeHtml(target.name)}</strong> (${escapeHtml(target.deviceCode)}).`,
+        'DELETE DEVICE'
+      );
+      return { ok: true };
+    }
+
+    setDevices((prev) => prev.filter((d) => d.id !== id));
+    addLog(`${t('log.adminDeletedDevice')} <strong>${escapeHtml(target.name)}</strong>.`, 'DELETE DEVICE');
+    return { ok: true };
+  }, [isAdmin, devices, addLog, t]);
+
+  // User actions (synced to `user_profiles` in Supabase mode: admin manages all except superadmin)
+  const addUser = useCallback(async (userData) => {
+    const requestedRole = userData.role || 'user';
+    if (!isSuperAdmin && requestedRole === 'superadmin') {
+      return { ok: false, error: 'superadmin_only' };
+    }
+
+    const targetHospitalId = Number(userData.hospitalId) || user?.hospitalId || 1;
+
+    const cleanUser = {
+      name: userData.name.trim(),
+      email: userData.email.trim().toLowerCase(),
+      role: requestedRole,
+      hospitalId: targetHospitalId,
+      hospital: targetHospitalId === 1 ? 'pranangklao' : (hospitalMapRef.current[targetHospitalId] || 'pranangklao'),
+      status: 'approved',
+    };
+
+    if (users.some((u) => u.email?.toLowerCase() === cleanUser.email)) {
+      return { ok: false, error: 'duplicate_email' };
+    }
+
+    if (!config.isMockEnabled) {
+      const { data: saved, error } = await insertSupabaseUserProfile(cleanUser, hospitalMapRef.current);
+      if (error) {
+        if (error.code === '23505') return { ok: false, error: 'duplicate_email' };
+        if (error.code === '42501') return { ok: false, error: 'permission_denied' };
+        return { ok: false, error: 'save_failed' };
+      }
+      if (!saved) return { ok: false, error: 'save_failed' };
+      setUsers((prev) => [...prev, saved]);
+      addLog(`${t('log.adminAddedUser')} <strong>${escapeHtml(saved.name)}</strong> (${escapeHtml(saved.role)}).`, 'CREATE USER');
+      return { ok: true, data: saved };
+    }
+
+    let created = null;
+    setUsers((prev) => {
+      const newId = prev.length ? Math.max(...prev.map((u) => Number(u.id) || 0), 0) + 1 : 1;
+      created = { ...cleanUser, id: newId };
+      return [...prev, created];
+    });
+    addLog(`${t('log.adminAddedUser')} <strong>${escapeHtml(cleanUser.name)}</strong> (${escapeHtml(cleanUser.role)}).`, 'CREATE USER');
+    return { ok: true, data: created };
+  }, [users, user, isSuperAdmin, addLog, t]);
+
+  const updateUser = useCallback(async (id, updated) => {
+    const existing = users.find((u) => u.id === id);
+    if (!existing) return { ok: false, error: 'not_found' };
+
+    const requestedRole = updated.role || existing.role || 'user';
+    const isTargetSuperAdmin = existing.role === 'superadmin';
+    const isNewRoleSuperAdmin = requestedRole === 'superadmin';
+
+    if (!isSuperAdmin && (isTargetSuperAdmin || isNewRoleSuperAdmin)) {
+      return { ok: false, error: 'superadmin_only' };
+    }
+
+    // Prevent demoting the last remaining superadmin
+    if (existing.role === 'superadmin' && requestedRole !== 'superadmin') {
+      const superAdminCount = users.filter((u) => u.role === 'superadmin').length;
+      if (superAdminCount <= 1) {
+        return { ok: false, error: 'last_superadmin' };
+      }
+    }
+
+    const targetHospitalId = Number(updated.hospitalId) || existing.hospitalId || user?.hospitalId || 1;
+
+    const cleanUpdated = {
+      name: updated.name.trim(),
+      email: updated.email.trim().toLowerCase(),
+      role: requestedRole,
+      hospitalId: targetHospitalId,
+      hospital: targetHospitalId === 1 ? 'pranangklao' : (hospitalMapRef.current[targetHospitalId] || 'pranangklao'),
+    };
+
+    if (users.some((u) => u.id !== id && u.email?.toLowerCase() === cleanUpdated.email)) {
+      return { ok: false, error: 'duplicate_email' };
+    }
+
+    let finalUser = { id, ...cleanUpdated };
+    if (!config.isMockEnabled) {
+      const { data: saved, error } = await updateSupabaseUserProfile(id, cleanUpdated, hospitalMapRef.current);
+      if (error) {
+        if (error.code === '23505') return { ok: false, error: 'duplicate_email' };
+        if (error.code === '42501') return { ok: false, error: 'permission_denied' };
+        return { ok: false, error: 'save_failed' };
+      }
+      if (!saved) return { ok: false, error: 'save_failed' };
+      finalUser = saved;
+    }
+
+    setUsers((prev) => prev.map((u) => (u.id === id ? { ...u, ...finalUser } : u)));
+    if (user && (user.id === id || user.email?.toLowerCase() === existing.email?.toLowerCase())) {
+      setUser((prev) => (prev ? { ...prev, ...finalUser } : prev));
+      if (hospitalMapRef.current[finalUser.hospitalId]) {
+        setHospitalName(hospitalMapRef.current[finalUser.hospitalId]);
+      }
+    }
+    addLog(`${t('log.adminUpdatedUser')} <strong>${escapeHtml(finalUser.name)}</strong> (${escapeHtml(finalUser.role)}).`, 'UPDATE USER');
+    return { ok: true, data: finalUser };
+  }, [users, user, isSuperAdmin, addLog, t]);
+
+  const deleteUser = useCallback(async (id) => {
+    const target = users.find((u) => u.id === id);
+    if (!target) return { ok: false, error: 'not_found' };
+
+    if (user && (target.id === user.id || target.email?.toLowerCase() === user.email?.toLowerCase())) {
+      return { ok: false, error: 'cannot_delete_self' };
+    }
+
+    if (!isSuperAdmin && target.role === 'superadmin') {
+      return { ok: false, error: 'superadmin_only' };
+    }
+
+    if (target.role === 'superadmin') {
+      const superAdminCount = users.filter((u) => u.role === 'superadmin').length;
+      if (superAdminCount <= 1) {
+        return { ok: false, error: 'last_superadmin' };
+      }
+    }
+
+    if (!config.isMockEnabled) {
+      const { ok: deleted, error } = await deleteSupabaseUserProfile(id);
+      if (!deleted) {
+        if (error?.code === '42501') return { ok: false, error: 'permission_denied' };
+        return { ok: false, error: 'delete_failed' };
+      }
+    }
+
+    setUsers((prev) => prev.filter((u) => u.id !== id));
+    addLog(`${t('log.adminDeletedUser')} <strong>${escapeHtml(target.name)}</strong>.`, 'DELETE USER');
+    return { ok: true };
+  }, [users, user, isSuperAdmin, addLog, t]);
+
+  const acceptPendingUser = useCallback(async (id) => {
+    const pending = pendingUsers.find((u) => u.id === id);
+    if (!pending) return { ok: false, error: 'not_found' };
+
+    const cleanEmail = pending.email.trim().toLowerCase();
+    if (users.some((u) => u.email?.toLowerCase() === cleanEmail)) {
+      return { ok: false, error: 'duplicate_email' };
+    }
+
+    if (!config.isMockEnabled) {
+      const { data: approved, error } = await updateSupabaseUserProfile(
+        id,
+        { status: 'approved', role: 'user' },
+        hospitalMapRef.current
+      );
+      if (error?.code === '42501') return { ok: false, error: 'permission_denied' };
+      if (!approved) return { ok: false, error: 'save_failed' };
+      setUsers((prev) => [...prev, approved]);
+      setPendingUsers((prev) => prev.filter((u) => u.id !== id));
+      addLog(`${t('log.adminAcceptedUser')} <strong>${escapeHtml(approved.name)}</strong>.`, 'CREATE USER');
+      return { ok: true, data: approved };
+    }
+
+    let accepted = null;
+    setUsers((prev) => {
+      const newId = prev.length ? Math.max(...prev.map((u) => Number(u.id) || 0), 0) + 1 : 1;
+      accepted = {
+        id: newId,
+        name: pending.name.trim(),
+        email: cleanEmail,
+        role: 'user',
+        hospital: pending.hospital || 'pranangklao',
+      };
+      return [...prev, accepted];
+    });
+    setPendingUsers((prev) => prev.filter((u) => u.id !== id));
+    addLog(`${t('log.adminAcceptedUser')} <strong>${escapeHtml(pending.name)}</strong>.`, 'CREATE USER');
+    return { ok: true, data: accepted };
+  }, [pendingUsers, users, addLog, t]);
+
+  const rejectPendingUser = useCallback(async (id) => {
+    const pending = pendingUsers.find((u) => u.id === id);
+    if (!pending) return { ok: false, error: 'not_found' };
+
+    if (!config.isMockEnabled) {
+      const { ok: deleted, error } = await deleteSupabaseUserProfile(id);
+      if (!deleted) {
+        if (error?.code === '42501') return { ok: false, error: 'permission_denied' };
+        return { ok: false, error: 'delete_failed' };
+      }
+    }
+
+    setPendingUsers((prev) => prev.filter((u) => u.id !== id));
+    addLog(`${t('log.adminRejectedUser')} <strong>${escapeHtml(pending.name)}</strong>.`, 'DELETE USER');
+    return { ok: true };
+  }, [pendingUsers, addLog, t]);
+
+  // Load real data after verified authentication
+  useEffect(() => {
+    if (config.isMockEnabled || !isAuthenticated) return;
+
+    let cancelled = false;
+    let unsubSensor = () => { };
+    let unsubManual = () => { };
+    let pollTimer = null;
+
+    const loadMeasurementsAndStations = async () => {
+      setSupabaseError(null);
+
+      const [hospitalsRes, stationsRes, manualRes] = await Promise.all([
+        getSupabaseHospitals(),
+        getSupabaseStations(),
+        getSupabaseManualMeasurements(200),
+      ]);
+
+      if (cancelled) return;
+
+      const firstErr = stationsRes.error || hospitalsRes.error;
+      if (firstErr) {
+        setSupabaseError({
+          code: firstErr.code || 'FETCH_ERROR',
+          message: firstErr.message || 'Unable to read from Supabase',
+        });
+        return;
+      }
+
+      const hospitalsList = hospitalsRes.data || [];
+      const stations = stationsRes.data || [];
+
+      const nextHospitalMap = {};
+      for (const h of hospitalsList) {
+        nextHospitalMap[h.hospital_id] = h.hospital_name;
+      }
+      hospitalMapRef.current = nextHospitalMap;
+
+      if (hospitalsList.length > 0) {
+        setHospitals(hospitalsList);
+        const myHospital =
+          hospitalsList.find((h) => h.hospital_id === (userRef.current?.hospitalId ?? 1)) ||
+          hospitalsList[0];
+        if (myHospital?.hospital_name) {
+          setHospitalName(myHospital.hospital_name);
+        }
+      }
+
+      const nextStationMap = {};
+      for (const s of stations) {
+        nextStationMap[s.station_id] = s;
+      }
+      stationMapRef.current = nextStationMap;
+      setDevices(mapStationsToDevices(stations, hospitalsList));
+
+      if (manualRes.data !== null) {
+        setManualHistory(manualRes.data);
+      }
+
+      const measurementsRes = await getSupabaseMeasurements(200, nextStationMap);
+      if (cancelled) return;
+
+      if (measurementsRes.error) {
+        setSupabaseError({
+          code: measurementsRes.error.code || 'FETCH_ERROR',
+          message: measurementsRes.error.message || 'Unable to read measurement_data',
+        });
+        return;
+      }
+
+      setSensorHistory(measurementsRes.data || []);
+
+      // Realtime: friend's `measurement_data`
+      unsubSensor = subscribeToSupabaseMeasurements(
+        (newRecord) => {
+          if (cancelled) return;
+          setSensorHistory((prev) => {
+            if (prev.some((item) => item.id === newRecord.id)) return prev;
+            return [newRecord, ...prev].slice(0, 200);
+          });
+
+          const isThai = languageRef.current === 'th';
+          const modeText =
+            newRecord.mode === 'after'
+              ? isThai ? 'หลังบำบัด' : 'After Treatment'
+              : isThai ? 'ก่อนบำบัด' : 'Before Treatment';
+          const phVal = newRecord.ph !== '-' ? newRecord.ph : newRecord.postPh;
+          addLog(
+            `Sensor telemetry (${escapeHtml(newRecord.stationName)}): <strong>${escapeHtml(modeText)}</strong> (pH: ${escapeHtml(phVal)})`,
+            'TELEMETRY',
+            false
+          );
+        },
+        () => stationMapRef.current
+      );
+
+      // Realtime: `manual_measurements` (INSERT / UPDATE / DELETE)
+      unsubManual = subscribeToSupabaseManualMeasurements({
+        onInsert: (newRecord) => {
+          if (cancelled) return;
+          setManualHistory((prev) => {
+            if (prev.some((item) => item.id === newRecord.id)) return prev;
+            return [newRecord, ...prev].slice(0, 500);
+          });
+          if (recentManualIdsRef.current.has(newRecord.id)) {
+            recentManualIdsRef.current.delete(newRecord.id);
+          }
+        },
+        onUpdate: (updatedRecord) => {
+          if (cancelled) return;
+          setManualHistory((prev) =>
+            prev.map((item) => (item.id === updatedRecord.id ? updatedRecord : item))
+          );
+        },
+        onDelete: (deletedId) => {
+          if (cancelled) return;
+          setManualHistory((prev) => prev.filter((item) => item.id !== deletedId));
+        },
+      });
+
+      setLastRefreshedAt(new Date().toISOString());
+
+      // Lightweight fallback poll every 60s when tab is visible
+      pollTimer = setInterval(async () => {
+        if (cancelled || document.visibilityState !== 'visible') return;
+        const [latestStations, latestMeasurements] = await Promise.all([
+          getSupabaseStations(),
+          getSupabaseMeasurements(200, stationMapRef.current),
+        ]);
+        if (cancelled) return;
+        if (latestStations.data !== null) {
+          const nextMap = {};
+          for (const s of latestStations.data) nextMap[s.station_id] = s;
+          stationMapRef.current = nextMap;
+          setDevices(mapStationsToDevices(latestStations.data, hospitalsList));
+        }
+        if (latestMeasurements.data !== null) {
+          setSensorHistory(latestMeasurements.data);
+          setLastRefreshedAt(new Date().toISOString());
+        }
+      }, 60000);
+    };
+
+    loadMeasurementsAndStations();
+
+    return () => {
+      cancelled = true;
+      unsubSensor();
+      unsubManual();
+      if (pollTimer) clearInterval(pollTimer);
+    };
+  }, [isAuthenticated, addLog]);
+
+  // Load admin-only tables (`user_profiles`, `system_logs`) ONLY when logged in as verified Admin
+  useEffect(() => {
+    if (config.isMockEnabled || !isAuthenticated || !isAdmin) return;
+
+    let cancelled = false;
+    const loadAdminData = async () => {
+      const [profilesRes, logsRes] = await Promise.all([
+        fetchUserDirectory(),
+        getSupabaseLogs(100),
+      ]);
+      if (cancelled) return;
+      if (profilesRes?.data) {
+        setUsers(profilesRes.data.users);
+        setPendingUsers(profilesRes.data.pendingUsers);
+      }
+      if (logsRes?.data !== null) {
+        setLogs(logsRes.data);
+      }
+    };
+
+    loadAdminData();
+    return () => {
+      cancelled = true;
+    };
+  }, [isAuthenticated, isAdmin, fetchUserDirectory]);
+
+  // Query arbitrary historical date range WITHOUT overwriting live Dashboard data or racing with 60s poll
+  const queryHistoryDateRange = useCallback(async ({ startDate, endDate }) => {
+    if (config.isMockEnabled || !isAuthenticated) {
+      return { data: null, error: null };
+    }
+    const options = {};
+    if (startDate) {
+      options.startIso = new Date(`${startDate}T00:00:00`).toISOString();
+    }
+    if (endDate) {
+      options.endIso = new Date(`${endDate}T23:59:59.999`).toISOString();
+    }
+
+    const [sensorRes, manualRes] = await Promise.all([
+      getSupabaseMeasurements(500, stationMapRef.current, options),
+      getSupabaseManualMeasurements(500, options),
+    ]);
+
+    const err = sensorRes.error || manualRes.error;
+    if (err) {
+      return { data: null, error: err };
+    }
+
+    const combined = [...(sensorRes.data || []), ...(manualRes.data || [])].sort(
+      (a, b) => (Date.parse(b?.timestamp) || 0) - (Date.parse(a?.timestamp) || 0)
+    );
+    return { data: combined, error: null };
+  }, [isAuthenticated]);
+
+  // Refresh live stations & latest measurements on demand
+  const refreshLiveData = useCallback(async () => {
+    if (config.isMockEnabled || !isAuthenticated) return { ok: true };
+    setIsRefreshing(true);
+    try {
+      const [hospitalsRes, stationsRes, manualRes] = await Promise.all([
+        getSupabaseHospitals(),
+        getSupabaseStations(),
+        getSupabaseManualMeasurements(200),
+      ]);
+
+      const firstErr = stationsRes.error || hospitalsRes.error;
+      if (firstErr) {
+        setSupabaseError({
+          code: firstErr.code || 'FETCH_ERROR',
+          message: firstErr.message || 'Unable to read from Supabase',
+        });
+        return { ok: false, error: firstErr.message };
+      }
+
+      setSupabaseError(null);
+      const hospitalsList = hospitalsRes.data || [];
+      const stations = stationsRes.data || [];
+
+      const nextHospitalMap = {};
+      for (const h of hospitalsList) nextHospitalMap[h.hospital_id] = h.hospital_name;
+      hospitalMapRef.current = nextHospitalMap;
+
+      if (hospitalsList.length > 0) {
+        setHospitals(hospitalsList);
+      }
+
+      const nextStationMap = {};
+      for (const s of stations) nextStationMap[s.station_id] = s;
+      stationMapRef.current = nextStationMap;
+      setDevices(mapStationsToDevices(stations, hospitalsList));
+
+      if (manualRes.data !== null) {
+        setManualHistory(manualRes.data);
+      }
+
+      const measurementsRes = await getSupabaseMeasurements(200, nextStationMap);
+      if (measurementsRes.error) {
+        setSupabaseError({
+          code: measurementsRes.error.code || 'FETCH_ERROR',
+          message: measurementsRes.error.message || 'Unable to read measurement_data',
+        });
+        return { ok: false, error: measurementsRes.error.message };
+      }
+
+      setSensorHistory(measurementsRes.data || []);
+      setLastRefreshedAt(new Date().toISOString());
+      return { ok: true };
+    } finally {
+      setIsRefreshing(false);
+    }
+  }, [isAuthenticated]);
+
+  // Save manual entry into `manual_measurements`
+  const addHistoryRecord = useCallback(async (record) => {
+    const modeLabel = record.mode === 'after' ? t('section.set1') : t('section.set2');
+    const actor = user?.email || 'unknown';
+
+    if (!config.isMockEnabled) {
+      const stations = Object.values(stationMapRef.current);
+      const matching = stations.filter((s) => resolveStationMode(s) === record.mode);
+      const preferred =
+        matching.find((s) => !String(s.device_code || '').toLowerCase().includes('test')) || matching[0];
+
+      const saved = await insertSupabaseManualMeasurement(record, {
+        hospitalId: user?.hospitalId ?? 1,
+        stationId: preferred?.station_id ?? null,
+        recordedBy: actor,
+      });
+
+      if (!saved) {
+        return { ok: false, error: 'save_failed' };
+      }
+
+      recentManualIdsRef.current.add(saved.id);
+      setTimeout(() => recentManualIdsRef.current.delete(saved.id), 30000);
+
+      setManualHistory((prev) => [saved, ...prev.filter((item) => item.id !== saved.id)].slice(0, 500));
+      addLog(
+        `Manual record saved by <strong>${escapeHtml(actor)}</strong> (${escapeHtml(modeLabel)}).`,
+        'MANUAL ENTRY',
+        true,
+        actor
+      );
+      return { ok: true, data: saved };
+    }
+
+    const localRecord = {
+      ...record,
+      id: `manual-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+      isManual: true,
+    };
+    setManualHistory((prev) => [localRecord, ...prev].slice(0, 500));
+    addLog(
+      `Manual record saved by <strong>${escapeHtml(actor)}</strong> (${escapeHtml(modeLabel)}).`,
+      'MANUAL ENTRY'
+    );
+    return { ok: true, data: localRecord };
+  }, [user, addLog, t]);
+
+  // Edit an existing manual measurement record (sensor records are read-only)
+  const updateHistoryRecord = useCallback(async (record, updatedValues) => {
+    if (isViewer || !record?.isManual) {
+      return { ok: false, error: 'forbidden' };
+    }
+    const actor = user?.email || 'unknown';
+    const modeLabel = (updatedValues.mode || record.mode) === 'after' ? t('section.set1') : t('section.set2');
+
+    if (!config.isMockEnabled) {
+      if (!record.dbId) return { ok: false, error: 'invalid_record' };
+      const saved = await updateSupabaseManualMeasurement(record.dbId, updatedValues);
+      if (!saved) return { ok: false, error: 'save_failed' };
+      setManualHistory((prev) => prev.map((item) => (item.id === saved.id ? saved : item)));
+      addLog(
+        `Manual record #${escapeHtml(record.dbId)} updated by <strong>${escapeHtml(actor)}</strong> (${escapeHtml(modeLabel)}).`,
+        'MANUAL ENTRY',
+        true,
+        actor
+      );
+      return { ok: true, data: saved };
+    }
+
+    const merged = { ...record, ...updatedValues };
+    setManualHistory((prev) => prev.map((item) => (item.id === record.id ? merged : item)));
+    addLog(
+      `Manual record updated by <strong>${escapeHtml(actor)}</strong> (${escapeHtml(modeLabel)}).`,
+      'MANUAL ENTRY'
+    );
+    return { ok: true, data: merged };
+  }, [isViewer, user, addLog, t]);
+
+  // Delete an existing manual measurement record (sensor records are read-only)
+  const deleteHistoryRecord = useCallback(async (record) => {
+    if (isViewer || !record?.isManual) {
+      return { ok: false, error: 'forbidden' };
+    }
+    const actor = user?.email || 'unknown';
+    const modeLabel = record.mode === 'after' ? t('section.set1') : t('section.set2');
+
+    if (!config.isMockEnabled) {
+      if (!record.dbId) return { ok: false, error: 'invalid_record' };
+      const deleted = await deleteSupabaseManualMeasurement(record.dbId);
+      if (!deleted) return { ok: false, error: 'delete_failed' };
+      setManualHistory((prev) => prev.filter((item) => item.id !== record.id));
+      addLog(
+        `Manual record #${escapeHtml(record.dbId)} deleted by <strong>${escapeHtml(actor)}</strong> (${escapeHtml(modeLabel)}).`,
+        'MANUAL ENTRY',
+        true,
+        actor
+      );
+      return { ok: true };
+    }
+
+    setManualHistory((prev) => prev.filter((item) => item.id !== record.id));
+    addLog(
+      `Manual record deleted by <strong>${escapeHtml(actor)}</strong> (${escapeHtml(modeLabel)}).`,
+      'MANUAL ENTRY'
+    );
+    return { ok: true };
+  }, [isViewer, user, addLog, t]);
+
+  const contextValue = useMemo(
+    () => ({
+      language,
+      toggleLanguage,
+      theme,
+      toggleTheme,
+      t,
+      hospitals,
+      hospitalName,
+      supabaseError,
+      isRefreshing,
+      lastRefreshedAt,
+      refreshLiveData,
+      queryHistoryDateRange,
+      user,
+      authLoading,
+      isPasswordRecovery,
+      authNotice,
+      clearAuthNotice: () => setAuthNotice(''),
+      isAuthenticated,
+      isSuperAdmin,
+      isAdmin,
+      isViewer,
+      login,
+      signUp,
+      requestPasswordReset,
+      completePasswordReset,
+      logout,
+      currentView,
+      setCurrentView,
+      isSidebarOpen,
+      setIsSidebarOpen,
+      toggleSidebar,
+      historyData,
+      addHistoryRecord,
+      updateHistoryRecord,
+      deleteHistoryRecord,
+      historyViewMode,
+      setHistoryViewMode,
+      devices,
+      addDevice,
+      updateDevice,
+      deleteDevice,
+      users,
+      addUser,
+      updateUser,
+      deleteUser,
+      pendingUsers,
+      acceptPendingUser,
+      rejectPendingUser,
+      logs,
+      addLog,
+    }),
+    [
+      language,
+      toggleLanguage,
+      theme,
+      toggleTheme,
+      t,
+      hospitals,
+      hospitalName,
+      supabaseError,
+      isRefreshing,
+      lastRefreshedAt,
+      refreshLiveData,
+      queryHistoryDateRange,
+      user,
+      authLoading,
+      isPasswordRecovery,
+      authNotice,
+      isAuthenticated,
+      isSuperAdmin,
+      isAdmin,
+      isViewer,
+      login,
+      signUp,
+      requestPasswordReset,
+      completePasswordReset,
+      logout,
+      currentView,
+      isSidebarOpen,
+      toggleSidebar,
+      historyData,
+      addHistoryRecord,
+      updateHistoryRecord,
+      deleteHistoryRecord,
+      historyViewMode,
+      devices,
+      addDevice,
+      updateDevice,
+      deleteDevice,
+      users,
+      addUser,
+      updateUser,
+      deleteUser,
+      pendingUsers,
+      acceptPendingUser,
+      rejectPendingUser,
+      logs,
+      addLog,
+    ]
+  );
+
+  return <AppContext.Provider value={contextValue}>{children}</AppContext.Provider>;
+}
+
+export function useApp() {
+  const context = useContext(AppContext);
+  if (!context) {
+    throw new Error('useApp must be used within an AppProvider');
+  }
+  return context;
+}
