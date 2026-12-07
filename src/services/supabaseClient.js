@@ -89,6 +89,7 @@ export function formatManualMeasurementRow(r) {
     dbId: r.id,
     hospitalId: r.hospital_id ?? 1,
     stationId: r.station_id ?? null,
+    sensorRecordId: r.sensor_record_id ?? null,
     isTestStation: false,
     timestamp: r.measured_at,
     mode: isBefore ? 'before' : 'after',
@@ -349,7 +350,7 @@ export async function getSupabaseMeasurements(limit = 100, stationMap = {}, opti
 }
 
 export function subscribeToSupabaseMeasurements(onNewRecord, getStationMap) {
-  if (!supabase) return () => {};
+  if (!supabase) return () => { };
 
   const channel = supabase
     .channel('realtime:measurement_data')
@@ -403,13 +404,21 @@ export async function getSupabaseManualMeasurements(limit = 100, options = {}) {
   }
 }
 
+function isMissingSensorRecordColumnError(error) {
+  if (!error) return false;
+  const code = String(error.code || '');
+  const msg = String(error.message || '').toLowerCase();
+  return (code === 'PGRST204' || code === '42703') && msg.includes('sensor_record_id');
+}
+
 export async function insertSupabaseManualMeasurement(record, meta = {}) {
   if (!supabase) return null;
   try {
     const isBefore = record.mode === 'before' || record.mode === 'pre';
+    const linkedSensorId = record.sensorRecordId ?? meta.sensorRecordId ?? null;
     const payload = {
       hospital_id: meta.hospitalId ?? 1,
-      station_id: meta.stationId ?? null,
+      station_id: record.stationId ?? meta.stationId ?? null,
       mode: isBefore ? 'pre' : 'post',
       measured_at: record.timestamp || new Date().toISOString(),
       ph: isBefore ? toNullableNumber(record.postPh) : toNullableNumber(record.ph),
@@ -423,11 +432,23 @@ export async function insertSupabaseManualMeasurement(record, meta = {}) {
       recorded_by: meta.recordedBy || null,
       note: meta.note || null,
     };
+    if (linkedSensorId !== null && linkedSensorId !== undefined && linkedSensorId !== '') {
+      payload.sensor_record_id = Number(linkedSensorId);
+    }
 
-    const { data, error } = await supabase
+    let { data, error } = await supabase
       .from('manual_measurements')
       .insert([payload])
       .select();
+
+    // Graceful fallback if supabase_manual_sensor_link.sql hasn't been executed yet
+    if (error && isMissingSensorRecordColumnError(error) && 'sensor_record_id' in payload) {
+      const { sensor_record_id, ...fallbackPayload } = payload;
+      ({ data, error } = await supabase
+        .from('manual_measurements')
+        .insert([fallbackPayload])
+        .select());
+    }
 
     if (error) {
       console.error('Supabase manual_measurements insert error:', error);
@@ -458,12 +479,30 @@ export async function updateSupabaseManualMeasurement(dbId, record) {
     if (record.timestamp) {
       payload.measured_at = record.timestamp;
     }
+    if (record.stationId !== undefined) {
+      payload.station_id = record.stationId ?? null;
+    }
+    if (record.sensorRecordId !== undefined) {
+      payload.sensor_record_id =
+        record.sensorRecordId !== null && record.sensorRecordId !== ''
+          ? Number(record.sensorRecordId)
+          : null;
+    }
 
-    const { data, error } = await supabase
+    let { data, error } = await supabase
       .from('manual_measurements')
       .update(payload)
       .eq('id', dbId)
       .select();
+
+    if (error && isMissingSensorRecordColumnError(error) && 'sensor_record_id' in payload) {
+      const { sensor_record_id, ...fallbackPayload } = payload;
+      ({ data, error } = await supabase
+        .from('manual_measurements')
+        .update(fallbackPayload)
+        .eq('id', dbId)
+        .select());
+    }
 
     if (error) {
       console.error('Supabase manual_measurements update error:', error);
@@ -496,7 +535,7 @@ export async function deleteSupabaseManualMeasurement(dbId) {
 }
 
 export function subscribeToSupabaseManualMeasurements(handlers) {
-  if (!supabase) return () => {};
+  if (!supabase) return () => { };
 
   const onInsert = typeof handlers === 'function' ? handlers : handlers?.onInsert;
   const onUpdate = typeof handlers === 'object' ? handlers?.onUpdate : null;
@@ -698,7 +737,7 @@ export async function getSupabaseSession() {
 }
 
 export function onSupabaseAuthStateChange(callback) {
-  if (!supabase) return () => {};
+  if (!supabase) return () => { };
   const { data } = supabase.auth.onAuthStateChange((event, session) => {
     callback(event, session);
   });

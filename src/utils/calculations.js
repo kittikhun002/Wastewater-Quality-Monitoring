@@ -161,8 +161,8 @@ export function getLatestParameterValue(historyData, mode, field, fallback = '-'
     const matchesMode = record.mode
       ? record.mode === mode
       : (isBefore
-          ? toHistoryNumber(record.postPh) !== null
-          : toHistoryNumber(record.ph) !== null);
+        ? toHistoryNumber(record.postPh) !== null
+        : toHistoryNumber(record.ph) !== null);
 
     if (matchesMode) {
       const val = record[targetKey];
@@ -282,9 +282,11 @@ export function exportHistoryCSV(historyData, lang = 'th', viewMode = 'daily', f
   const rows = viewData.map((d) => {
     const sourceLabel = viewMode === 'monthly'
       ? 'Monthly Avg'
-      : d.isManual
-        ? 'Manual'
-        : `Sensor${d.stationName ? ` (${d.stationName})` : ''}`;
+      : d.isCombined
+        ? `Sensor + Lab${d.stationName ? ` (${d.stationName})` : ''}`
+        : d.isManual
+          ? 'Manual'
+          : `Sensor${d.stationName ? ` (${d.stationName})` : ''}`;
     return `${d.dataset},"${sourceLabel.replace(/"/g, '""')}","${String(d.label).replace(/"/g, '""')}",${d.ph},${d.do},${d.ss},${d.nitrite},${d.nitrate},${d.phosphate},${d.levelIn},${d.levelOut}`;
   });
   const csv = header.concat(rows).join('\n');
@@ -297,6 +299,150 @@ export function exportHistoryCSV(historyData, lang = 'th', viewMode = 'daily', f
   a.click();
   document.body.removeChild(a);
   setTimeout(() => window.URL.revokeObjectURL(url), 1000);
+}
+
+export function buildSensorManualPairMap(sensorRows = [], manualRows = []) {
+  const bySensorId = new Map();
+  const matchedManualIds = new Set();
+
+  if (!Array.isArray(sensorRows) || !Array.isArray(manualRows) || sensorRows.length === 0 || manualRows.length === 0) {
+    return { bySensorId, matchedManualIds };
+  }
+
+  // Pass 1: exact match by sensorRecordId === sensor.recordId
+  const sensorByRecordId = new Map();
+  for (const s of sensorRows) {
+    if (s?.recordId !== null && s?.recordId !== undefined) {
+      sensorByRecordId.set(Number(s.recordId), s);
+    }
+  }
+
+  for (const m of manualRows) {
+    if (!m || m.sensorRecordId === null || m.sensorRecordId === undefined) continue;
+    const matchedSensor = sensorByRecordId.get(Number(m.sensorRecordId));
+    if (matchedSensor && !bySensorId.has(matchedSensor.id)) {
+      bySensorId.set(matchedSensor.id, m);
+      matchedManualIds.add(m.id);
+    }
+  }
+
+  // Pass 2: fallback match by exact timestamp + mode (+ compatible stationId) for legacy / unmigrated rows
+  const sensorsByTsMode = new Map();
+  for (const s of sensorRows) {
+    if (!s || bySensorId.has(s.id)) continue;
+    const ts = Date.parse(s.timestamp);
+    if (!Number.isFinite(ts)) continue;
+    const key = `${s.mode || 'after'}|${ts}`;
+    if (!sensorsByTsMode.has(key)) sensorsByTsMode.set(key, []);
+    sensorsByTsMode.get(key).push(s);
+  }
+
+  for (const m of manualRows) {
+    if (!m || matchedManualIds.has(m.id)) continue;
+    if (m.sensorRecordId !== null && m.sensorRecordId !== undefined) continue;
+    const ts = Date.parse(m.timestamp);
+    if (!Number.isFinite(ts)) continue;
+    const key = `${m.mode || 'after'}|${ts}`;
+    const candidates = sensorsByTsMode.get(key);
+    if (!candidates || candidates.length === 0) continue;
+
+    const matchedSensor = candidates.find(
+      (s) =>
+        !bySensorId.has(s.id) &&
+        (m.stationId == null || s.stationId == null || Number(m.stationId) === Number(s.stationId))
+    );
+    if (matchedSensor) {
+      bySensorId.set(matchedSensor.id, m);
+      matchedManualIds.add(m.id);
+    }
+  }
+
+  return { bySensorId, matchedManualIds };
+}
+
+function pickMergedValue(manualVal, sensorVal) {
+  return toHistoryNumber(manualVal) !== null ? manualVal : sensorVal;
+}
+
+export function mergeSensorAndManualRecords(records = [], datasetMode = 'after') {
+  const sensorRows = [];
+  const manualRows = [];
+
+  for (const r of records) {
+    if (!r) continue;
+    if (r.isManual) {
+      manualRows.push(r);
+    } else {
+      sensorRows.push(r);
+    }
+  }
+
+  const { bySensorId, matchedManualIds } = buildSensorManualPairMap(sensorRows, manualRows);
+  const allKeys = [
+    'ph', 'do', 'ss', 'nitrite', 'nitrate', 'phosphate', 'levelIn', 'levelOut',
+    'postPh', 'postDo', 'postSs', 'postNitrite', 'postNitrate', 'postPhosphate', 'postLevelIn', 'postLevelOut',
+  ];
+
+  const merged = [];
+
+  for (const s of sensorRows) {
+    const pairedManual = bySensorId.get(s.id);
+    if (pairedManual) {
+      const combined = {
+        ...s,
+        id: s.id,
+        dbId: pairedManual.dbId ?? null,
+        recordId: s.recordId ?? null,
+        stationId: s.stationId ?? pairedManual.stationId ?? null,
+        stationName: s.stationName || null,
+        recordedBy: pairedManual.recordedBy || null,
+        note: pairedManual.note || null,
+        timestamp: s.timestamp,
+        mode: datasetMode,
+        isManual: false,
+        isCombined: true,
+        hasSensor: true,
+        hasManual: true,
+        sensorPh: datasetMode === 'before' ? s.postPh : s.ph,
+        sensorDo: datasetMode === 'before' ? s.postDo : s.do,
+        manualRecord: pairedManual,
+        sensorRecord: s,
+      };
+      for (const k of allKeys) {
+        combined[k] = pickMergedValue(pairedManual[k], s[k]);
+      }
+      merged.push(combined);
+    } else {
+      merged.push({
+        ...s,
+        isManual: false,
+        isCombined: false,
+        hasSensor: true,
+        hasManual: false,
+        sensorPh: datasetMode === 'before' ? s.postPh : s.ph,
+        sensorDo: datasetMode === 'before' ? s.postDo : s.do,
+        manualRecord: null,
+        sensorRecord: s,
+      });
+    }
+  }
+
+  for (const m of manualRows) {
+    if (matchedManualIds.has(m.id)) continue;
+    merged.push({
+      ...m,
+      isManual: true,
+      isCombined: false,
+      hasSensor: false,
+      hasManual: true,
+      sensorPh: '-',
+      sensorDo: '-',
+      manualRecord: m,
+      sensorRecord: null,
+    });
+  }
+
+  return getSortedDescending(merged);
 }
 
 export function getProcessedHistoryViewData(
@@ -317,12 +463,10 @@ export function getProcessedHistoryViewData(
   const startMs = filters.startDate ? new Date(`${filters.startDate}T00:00:00`).getTime() : null;
   const endMs = filters.endDate ? new Date(`${filters.endDate}T23:59:59.999`).getTime() : null;
 
-  const filtered = historyData.filter((record) => {
+  // Step 1: Filter by test station, date range, and datasetMode BEFORE merging so paired rows stay together
+  const modeFiltered = historyData.filter((record) => {
     if (!record) return false;
     if (!includeTestStations && record.isTestStation) return false;
-
-    if (sourceFilter === 'manual' && !record.isManual) return false;
-    if (sourceFilter === 'sensor' && record.isManual) return false;
 
     if (startMs !== null || endMs !== null) {
       const ts = Date.parse(record.timestamp);
@@ -336,7 +480,16 @@ export function getProcessedHistoryViewData(
     return sourceFields.some((field) => toHistoryNumber(record[field]) !== null);
   });
 
-  const sorted = getSortedDescending(filtered);
+  // Step 2: Merge paired sensor + manual records into unified timestamp rows
+  const merged = mergeSensorAndManualRecords(modeFiltered, datasetMode);
+
+  // Step 3: Apply source filter on merged rows
+  const sorted = merged.filter((row) => {
+    if (sourceFilter === 'manual') return row.hasManual;
+    if (sourceFilter === 'sensor') return row.hasSensor;
+    return true;
+  });
+
   const mapField = (row, afterKey, beforeKey) => (isBefore ? row[beforeKey] : row[afterKey]);
 
   if (viewMode === 'daily') {
@@ -347,13 +500,22 @@ export function getProcessedHistoryViewData(
       return {
         id: row.id ?? `${row.timestamp}-${datasetMode}`,
         dbId: row.dbId ?? null,
+        recordId: row.recordId ?? null,
+        stationId: row.stationId ?? null,
         isManual: Boolean(row.isManual),
+        isCombined: Boolean(row.isCombined),
+        hasSensor: Boolean(row.hasSensor),
+        hasManual: Boolean(row.hasManual),
         isTestStation: Boolean(row.isTestStation),
         stationName: row.stationName || null,
         recordedBy: row.recordedBy || null,
+        sensorPh: formatNumericValue(row.sensorPh, 2),
+        sensorDo: formatNumericValue(row.sensorDo, 2),
         timestamp: row.timestamp,
         mode: datasetMode,
-        rawRecord: row,
+        manualRecord: row.manualRecord || null,
+        sensorRecord: row.sensorRecord || null,
+        rawRecord: row.manualRecord || row,
         label: formatHistoryTimestamp(row.timestamp, lang),
         chartLabel: formatHistoryDayLabel(row.timestamp, lang),
         ph: formatNumericValue(ph, 2),
@@ -374,25 +536,25 @@ export function getProcessedHistoryViewData(
   const monthBuckets = new Map();
   const fields = isBefore
     ? [
-        { out: 'ph', src: 'postPh' },
-        { out: 'do', src: 'postDo' },
-        { out: 'ss', src: 'postSs' },
-        { out: 'nitrite', src: 'postNitrite' },
-        { out: 'nitrate', src: 'postNitrate' },
-        { out: 'phosphate', src: 'postPhosphate' },
-        { out: 'levelIn', src: 'postLevelIn' },
-        { out: 'levelOut', src: 'postLevelOut' },
-      ]
+      { out: 'ph', src: 'postPh' },
+      { out: 'do', src: 'postDo' },
+      { out: 'ss', src: 'postSs' },
+      { out: 'nitrite', src: 'postNitrite' },
+      { out: 'nitrate', src: 'postNitrate' },
+      { out: 'phosphate', src: 'postPhosphate' },
+      { out: 'levelIn', src: 'postLevelIn' },
+      { out: 'levelOut', src: 'postLevelOut' },
+    ]
     : [
-        { out: 'ph', src: 'ph' },
-        { out: 'do', src: 'do' },
-        { out: 'ss', src: 'ss' },
-        { out: 'nitrite', src: 'nitrite' },
-        { out: 'nitrate', src: 'nitrate' },
-        { out: 'phosphate', src: 'phosphate' },
-        { out: 'levelIn', src: 'levelIn' },
-        { out: 'levelOut', src: 'levelOut' },
-      ];
+      { out: 'ph', src: 'ph' },
+      { out: 'do', src: 'do' },
+      { out: 'ss', src: 'ss' },
+      { out: 'nitrite', src: 'nitrite' },
+      { out: 'nitrate', src: 'nitrate' },
+      { out: 'phosphate', src: 'phosphate' },
+      { out: 'levelIn', src: 'levelIn' },
+      { out: 'levelOut', src: 'levelOut' },
+    ];
 
   for (const row of sorted) {
     const date = new Date(row.timestamp);

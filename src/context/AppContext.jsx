@@ -171,14 +171,16 @@ export function AppProvider({ children }) {
     }
   });
 
-  // Combined history data sorted newest-first
+  // Combined history data sorted newest-first (manual precedes sensor on identical timestamp so explicit overrides win)
   const historyData = useMemo(() => {
     if (config.isMockEnabled) return manualHistory;
     if (manualHistory.length === 0) return sensorHistory;
     if (sensorHistory.length === 0) return manualHistory;
-    return [...sensorHistory, ...manualHistory].sort(
-      (a, b) => (Date.parse(b?.timestamp) || 0) - (Date.parse(a?.timestamp) || 0)
-    );
+    return [...sensorHistory, ...manualHistory].sort((a, b) => {
+      const diff = (Date.parse(b?.timestamp) || 0) - (Date.parse(a?.timestamp) || 0);
+      if (diff !== 0) return diff;
+      return (b?.isManual ? 1 : 0) - (a?.isManual ? 1 : 0);
+    });
   }, [sensorHistory, manualHistory]);
 
   // System Logs (`system_logs` in Supabase mode, localStorage in mock mode)
@@ -765,11 +767,11 @@ export function AppProvider({ children }) {
           prev.map((item) =>
             item.stationId === savedStation.station_id
               ? {
-                  ...item,
-                  stationName: savedStation.station_name,
-                  deviceCode: savedStation.device_code || '',
-                  isTestStation: nextIsTest,
-                }
+                ...item,
+                stationName: savedStation.station_name,
+                deviceCode: savedStation.device_code || '',
+                isTestStation: nextIsTest,
+              }
               : item
           )
         );
@@ -1220,10 +1222,14 @@ export function AppProvider({ children }) {
       return { data: null, error: err };
     }
 
-    const combined = [...(sensorRes.data || []), ...(manualRes.data || [])].sort(
-      (a, b) => (Date.parse(b?.timestamp) || 0) - (Date.parse(a?.timestamp) || 0)
-    );
-    return { data: combined, error: null };
+    const sensorData = sensorRes.data || [];
+    const manualData = manualRes.data || [];
+    const combined = [...sensorData, ...manualData].sort((a, b) => {
+      const diff = (Date.parse(b?.timestamp) || 0) - (Date.parse(a?.timestamp) || 0);
+      if (diff !== 0) return diff;
+      return (b?.isManual ? 1 : 0) - (a?.isManual ? 1 : 0);
+    });
+    return { data: combined, sensorData, manualData, error: null };
   }, [isAuthenticated]);
 
   // Refresh live stations & latest measurements on demand
@@ -1297,7 +1303,8 @@ export function AppProvider({ children }) {
 
       const saved = await insertSupabaseManualMeasurement(record, {
         hospitalId: user?.hospitalId ?? 1,
-        stationId: preferred?.station_id ?? null,
+        stationId: record.stationId ?? preferred?.station_id ?? null,
+        sensorRecordId: record.sensorRecordId ?? null,
         recordedBy: actor,
       });
 
@@ -1322,6 +1329,9 @@ export function AppProvider({ children }) {
       ...record,
       id: `manual-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
       isManual: true,
+      recordedBy: actor,
+      stationId: record.stationId ?? null,
+      sensorRecordId: record.sensorRecordId ?? null,
     };
     setManualHistory((prev) => [localRecord, ...prev].slice(0, 500));
     addLog(
@@ -1423,6 +1433,8 @@ export function AppProvider({ children }) {
       currentView,
       setCurrentView,
       historyData,
+      sensorHistory,
+      manualHistory,
       addHistoryRecord,
       updateHistoryRecord,
       deleteHistoryRecord,
@@ -1470,6 +1482,8 @@ export function AppProvider({ children }) {
       logout,
       currentView,
       historyData,
+      sensorHistory,
+      manualHistory,
       addHistoryRecord,
       updateHistoryRecord,
       deleteHistoryRecord,

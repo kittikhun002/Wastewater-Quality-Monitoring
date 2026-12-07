@@ -9,6 +9,8 @@ import {
   Trash2,
   Cpu,
   PenLine,
+  Layers,
+  Plus,
 } from 'lucide-react';
 import { useApp } from '../context/AppContext';
 import {
@@ -88,8 +90,8 @@ export default function HistoryView() {
   const [afterPage, setAfterPage] = useState(1);
   const [beforePage, setBeforePage] = useState(1);
 
-  // Manual edit modal state
-  const [editingRecord, setEditingRecord] = useState(null);
+  // Manual add/edit modal state: { editingRecord, sensorContext } | null
+  const [modalState, setModalState] = useState(null);
 
   const isLight = theme === 'light';
 
@@ -174,23 +176,33 @@ export default function HistoryView() {
   };
 
   const handleDeleteManual = async (row) => {
-    if (!row?.isManual || !row.rawRecord) return;
-    if (!window.confirm(t('history.deleteManualConfirm'))) return;
-    const result = await deleteHistoryRecord(row.rawRecord);
+    const targetManual = row?.manualRecord || (row?.isManual ? row.rawRecord : null);
+    if (!targetManual) return;
+    const confirmMsg = row.isCombined
+      ? t('history.deleteCombinedLabConfirm')
+      : t('history.deleteManualConfirm');
+    if (!window.confirm(confirmMsg)) return;
+    const result = await deleteHistoryRecord(targetManual);
     if (!result?.ok) {
       alert(t('alert.deleteFailed'));
       return;
     }
     if (rangedHistory !== null) {
-      setRangedHistory((prev) => (prev ? prev.filter((item) => item.id !== row.id) : prev));
+      setRangedHistory((prev) => (prev ? prev.filter((item) => item.id !== targetManual.id) : prev));
     }
   };
 
-  const handleEditSaved = (updatedRecord) => {
-    if (rangedHistory !== null && updatedRecord) {
-      setRangedHistory((prev) =>
-        prev ? prev.map((item) => (item.id === updatedRecord.id ? updatedRecord : item)) : prev
-      );
+  const handleModalSaved = (savedRecord, actionType) => {
+    if (rangedHistory !== null && savedRecord) {
+      if (actionType === 'add') {
+        setRangedHistory((prev) =>
+          prev ? [savedRecord, ...prev.filter((item) => item.id !== savedRecord.id)] : prev
+        );
+      } else {
+        setRangedHistory((prev) =>
+          prev ? prev.map((item) => (item.id === savedRecord.id ? savedRecord : item)) : prev
+        );
+      }
     }
   };
 
@@ -212,6 +224,20 @@ export default function HistoryView() {
   };
 
   const renderSourceBadge = (row) => {
+    if (row.isCombined) {
+      const tooltipParts = [
+        t('history.sourceCombined'),
+        row.stationName,
+        row.recordedBy && `${t('history.recordedBy')}: ${row.recordedBy}`,
+        row.sensorPh !== '-' && row.sensorPh !== row.ph && `${t('history.sourceSensor')} pH: ${row.sensorPh}`,
+        row.sensorDo !== '-' && row.sensorDo !== row.do && `${t('history.sourceSensor')} DO: ${row.sensorDo}`,
+      ].filter(Boolean);
+      return (
+        <span className="source-badge combined" title={tooltipParts.join(' · ')}>
+          <Layers size={11} /> <span className="src-text">{t('history.sourceCombined')}</span>
+        </span>
+      );
+    }
     if (row.isManual) {
       return (
         <span
@@ -233,31 +259,58 @@ export default function HistoryView() {
   };
 
   const renderActionButtons = (row) => {
-    if (!row.isManual) {
-      return <span style={{ color: 'var(--text-faint)', fontSize: 12 }}>—</span>;
+    if (row.hasManual && row.manualRecord) {
+      return (
+        <div className="row-actions">
+          <button
+            type="button"
+            className="icon-action-btn"
+            onClick={() =>
+              setModalState({
+                editingRecord: row.manualRecord,
+                sensorContext: row.sensorRecord || null,
+              })
+            }
+            title={row.isCombined ? t('history.editLabTitle') : t('devices.edit')}
+            aria-label="Edit manual record"
+          >
+            <Edit2 size={14} />
+          </button>
+          <button
+            type="button"
+            className="icon-action-btn danger"
+            onClick={() => handleDeleteManual(row)}
+            title={row.isCombined ? t('history.deleteLabTooltip') : t('common.delete')}
+            aria-label="Delete manual record"
+          >
+            <Trash2 size={14} />
+          </button>
+        </div>
+      );
     }
-    return (
-      <div className="row-actions">
-        <button
-          type="button"
-          className="icon-action-btn"
-          onClick={() => setEditingRecord(row.rawRecord)}
-          title={t('devices.edit')}
-          aria-label="Edit manual record"
-        >
-          <Edit2 size={14} />
-        </button>
-        <button
-          type="button"
-          className="icon-action-btn danger"
-          onClick={() => handleDeleteManual(row)}
-          title={t('common.delete')}
-          aria-label="Delete manual record"
-        >
-          <Trash2 size={14} />
-        </button>
-      </div>
-    );
+
+    if (row.hasSensor && !row.isTestStation && row.sensorRecord) {
+      return (
+        <div className="row-actions">
+          <button
+            type="button"
+            className="icon-action-btn add-lab"
+            onClick={() =>
+              setModalState({
+                editingRecord: null,
+                sensorContext: row.sensorRecord,
+              })
+            }
+            title={t('history.addLabTooltip')}
+            aria-label="Add lab data for this timestamp"
+          >
+            <Plus size={14} />
+          </button>
+        </div>
+      );
+    }
+
+    return <span style={{ color: 'var(--text-faint)', fontSize: 12 }}>—</span>;
   };
 
   // ตารางของแต่ละบ่อ (ใช้ร่วมกันทั้งสองฝั่ง)
@@ -437,10 +490,11 @@ export default function HistoryView() {
       </div>
 
       <ManualEditModal
-        isOpen={Boolean(editingRecord)}
-        onClose={() => setEditingRecord(null)}
-        editingRecord={editingRecord}
-        onSaved={handleEditSaved}
+        isOpen={Boolean(modalState)}
+        onClose={() => setModalState(null)}
+        editingRecord={modalState?.editingRecord || null}
+        sensorContext={modalState?.sensorContext || null}
+        onSaved={handleModalSaved}
       />
     </div>
   );
