@@ -9,6 +9,8 @@ import {
   LinearScale,
   Legend,
   Tooltip,
+  Filler,
+  Interaction,
 } from 'chart.js';
 
 let isRegistered = false;
@@ -24,9 +26,10 @@ export function ensureChartRegistered() {
     CategoryScale,
     LinearScale,
     Legend,
-    Tooltip
+    Tooltip,
+    Filler
   );
   isRegistered = true;
 }
 
-export { ChartJS };
+export { ChartJS, Interaction };

@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState, useMemo } from 'react';
+import React, { useEffect, useState, useMemo } from 'react';
 import {
   Download,
   Search,
@@ -10,16 +10,14 @@ import {
   Cpu,
   PenLine,
 } from 'lucide-react';
-import { ChartJS, ensureChartRegistered } from '../utils/chartSetup';
 import { useApp } from '../context/AppContext';
 import {
   getProcessedHistoryViewData,
   exportHistoryCSV,
 } from '../utils/calculations';
 import ManualEditModal from '../components/ManualEditModal';
+import PondTrendChart from '../components/PondTrendChart';
 import config from '../config';
-
-ensureChartRegistered();
 
 const PAGE_SIZE = 10;
 
@@ -94,18 +92,6 @@ export default function HistoryView() {
   const [editingRecord, setEditingRecord] = useState(null);
 
   const isLight = theme === 'light';
-  const labelColor = isLight ? '#475569' : '#94a3b8';
-  const gridColor = isLight ? 'rgba(0, 0, 0, 0.08)' : 'rgba(255, 255, 255, 0.06)';
-  const tooltipBg = isLight ? '#ffffff' : '#1e293b';
-  const tooltipTitle = isLight ? '#0f172a' : '#f8fafc';
-  const tooltipBody = isLight ? '#334155' : '#cbd5e1';
-  const tooltipBorder = isLight ? 'rgba(0, 0, 0, 0.12)' : 'rgba(255, 255, 255, 0.1)';
-  const beforePhLabel = t('history.beforePh');
-
-  const chartAfterRef = useRef(null);
-  const chartBeforeRef = useRef(null);
-  const chartInstanceAfter = useRef(null);
-  const chartInstanceBefore = useRef(null);
 
   const activeFilters = useMemo(
     () => ({
@@ -208,223 +194,40 @@ export default function HistoryView() {
     }
   };
 
-  // Line Chart 1: หลังบำบัด (After Treatment: pH & DO)
-  useEffect(() => {
-    if (!chartAfterRef.current) return;
-
-    const chartData = [...afterViewData].reverse();
-    const labels = chartData.map((d) => d.chartLabel);
-    const phData = chartData.map((d) => d.chartPh);
-    const doData = chartData.map((d) => d.chartDo);
-
-    const phColor = isLight ? '#0284c7' : '#38bdf8';
-    const phBg = isLight ? 'rgba(2, 132, 199, 0.12)' : 'rgba(56, 189, 248, 0.1)';
-    const doColor = isLight ? '#0d9488' : '#2dd4bf';
-    const doBg = isLight ? 'rgba(13, 148, 136, 0.12)' : 'rgba(45, 212, 191, 0.1)';
-
-    if (chartInstanceAfter.current) {
-      const chart = chartInstanceAfter.current;
-      chart.data.labels = labels;
-      chart.data.datasets[0].data = phData;
-      chart.data.datasets[0].borderColor = phColor;
-      chart.data.datasets[0].backgroundColor = phBg;
-      chart.data.datasets[1].data = doData;
-      chart.data.datasets[1].borderColor = doColor;
-      chart.data.datasets[1].backgroundColor = doBg;
-      chart.options.plugins.legend.labels.color = labelColor;
-      chart.options.plugins.tooltip.backgroundColor = tooltipBg;
-      chart.options.plugins.tooltip.titleColor = tooltipTitle;
-      chart.options.plugins.tooltip.bodyColor = tooltipBody;
-      chart.options.plugins.tooltip.borderColor = tooltipBorder;
-      chart.options.scales.y.grid.color = gridColor;
-      chart.options.scales.y.ticks.color = labelColor;
-      chart.options.scales.x.ticks.color = labelColor;
-      chart.update('none');
-      return;
-    }
-
-    const ctx = chartAfterRef.current.getContext('2d');
-    chartInstanceAfter.current = new ChartJS(ctx, {
-      type: 'line',
-      data: {
-        labels,
-        datasets: [
-          {
-            label: 'pH',
-            data: phData,
-            borderColor: phColor,
-            backgroundColor: phBg,
-            borderWidth: 2,
-            tension: 0.35,
-            pointRadius: 3,
-            pointHoverRadius: 6,
-          },
-          {
-            label: 'DO (mg/L)',
-            data: doData,
-            borderColor: doColor,
-            backgroundColor: doBg,
-            borderWidth: 2,
-            tension: 0.35,
-            pointRadius: 3,
-            pointHoverRadius: 6,
-          },
-        ],
-      },
-      options: {
-        responsive: true,
-        maintainAspectRatio: false,
-        animation: false,
-        plugins: {
-          legend: { labels: { color: labelColor } },
-          tooltip: {
-            backgroundColor: tooltipBg,
-            titleColor: tooltipTitle,
-            bodyColor: tooltipBody,
-            borderColor: tooltipBorder,
-            borderWidth: 1,
-          },
-        },
-        scales: {
-          y: {
-            grid: { color: gridColor },
-            ticks: { color: labelColor },
-          },
-          x: {
-            grid: { display: false },
-            ticks: { color: labelColor },
-          },
-        },
-      },
-    });
-  }, [afterViewData, labelColor, gridColor, tooltipBg, tooltipTitle, tooltipBody, tooltipBorder, isLight]);
-
-  // Line Chart 2: ก่อนบำบัด (Before Treatment: pH & DO)
-  useEffect(() => {
-    if (!chartBeforeRef.current) return;
-
-    const chartData = [...beforeViewData].reverse();
-    const labels = chartData.map((d) => d.chartLabel);
-    const phData = chartData.map((d) => d.chartPh);
-    const doData = chartData.map((d) => d.chartDo);
-
-    const beforeColor = isLight ? '#d97706' : '#f59e0b';
-    const beforeBg = isLight ? 'rgba(217, 119, 6, 0.12)' : 'rgba(245, 158, 11, 0.1)';
-    const beforeDoColor = isLight ? '#ea580c' : '#fb923c';
-    const beforeDoBg = isLight ? 'rgba(234, 88, 12, 0.12)' : 'rgba(251, 146, 60, 0.1)';
-
-    if (chartInstanceBefore.current) {
-      const chart = chartInstanceBefore.current;
-      chart.data.labels = labels;
-      chart.data.datasets[0].label = beforePhLabel;
-      chart.data.datasets[0].data = phData;
-      chart.data.datasets[0].borderColor = beforeColor;
-      chart.data.datasets[0].backgroundColor = beforeBg;
-      chart.data.datasets[1].data = doData;
-      chart.data.datasets[1].borderColor = beforeDoColor;
-      chart.data.datasets[1].backgroundColor = beforeDoBg;
-      chart.options.plugins.legend.labels.color = labelColor;
-      chart.options.plugins.tooltip.backgroundColor = tooltipBg;
-      chart.options.plugins.tooltip.titleColor = tooltipTitle;
-      chart.options.plugins.tooltip.bodyColor = tooltipBody;
-      chart.options.plugins.tooltip.borderColor = tooltipBorder;
-      chart.options.scales.y.grid.color = gridColor;
-      chart.options.scales.y.ticks.color = labelColor;
-      chart.options.scales.x.ticks.color = labelColor;
-      chart.update('none');
-      return;
-    }
-
-    const ctx = chartBeforeRef.current.getContext('2d');
-    chartInstanceBefore.current = new ChartJS(ctx, {
-      type: 'line',
-      data: {
-        labels,
-        datasets: [
-          {
-            label: beforePhLabel,
-            data: phData,
-            borderColor: beforeColor,
-            backgroundColor: beforeBg,
-            borderWidth: 2,
-            tension: 0.35,
-            pointRadius: 3,
-            pointHoverRadius: 6,
-          },
-          {
-            label: 'DO (mg/L)',
-            data: doData,
-            borderColor: beforeDoColor,
-            backgroundColor: beforeDoBg,
-            borderWidth: 2,
-            tension: 0.35,
-            pointRadius: 3,
-            pointHoverRadius: 6,
-          },
-        ],
-      },
-      options: {
-        responsive: true,
-        maintainAspectRatio: false,
-        animation: false,
-        plugins: {
-          legend: { labels: { color: labelColor } },
-          tooltip: {
-            backgroundColor: tooltipBg,
-            titleColor: tooltipTitle,
-            bodyColor: tooltipBody,
-            borderColor: tooltipBorder,
-            borderWidth: 1,
-          },
-        },
-        scales: {
-          y: {
-            grid: { color: gridColor },
-            ticks: { color: labelColor },
-          },
-          x: {
-            grid: { display: false },
-            ticks: { color: labelColor },
-          },
-        },
-      },
-    });
-  }, [beforeViewData, beforePhLabel, labelColor, gridColor, tooltipBg, tooltipTitle, tooltipBody, tooltipBorder, isLight]);
-
-  useEffect(() => () => {
-    if (chartInstanceAfter.current) {
-      chartInstanceAfter.current.destroy();
-      chartInstanceAfter.current = null;
-    }
-    if (chartInstanceBefore.current) {
-      chartInstanceBefore.current.destroy();
-      chartInstanceBefore.current = null;
-    }
-  }, []);
-
   const isDaily = historyViewMode === 'daily';
   const showActionsCol = isDaily && !isViewer;
 
   const afterPageRows = afterViewData.slice((afterPage - 1) * PAGE_SIZE, afterPage * PAGE_SIZE);
   const beforePageRows = beforeViewData.slice((beforePage - 1) * PAGE_SIZE, beforePage * PAGE_SIZE);
 
+  // "07 ธ.ค. 2569 14:28" → วันที่ / เวลา คนละบรรทัด (ตารางแคบ)
+  const renderStamp = (label) => {
+    const m = /^(.*\S)\s+(\d{1,2}:\d{2})$/.exec(label || '');
+    if (!m) return label;
+    return (
+      <span className="stamp">
+        <span>{m[1]}</span> <span className="stamp-time">{m[2]}</span>
+      </span>
+    );
+  };
+
   const renderSourceBadge = (row) => {
     if (row.isManual) {
       return (
         <span
           className="source-badge manual"
-          title={row.recordedBy ? `${t('history.recordedBy')}: ${row.recordedBy}` : undefined}
+          title={[t('history.sourceManual'), row.recordedBy && `${t('history.recordedBy')}: ${row.recordedBy}`].filter(Boolean).join(' · ')}
         >
-          <PenLine size={11} /> {t('history.sourceManual')}
+          <PenLine size={11} /> <span className="src-text">{t('history.sourceManual')}</span>
         </span>
       );
     }
     return (
       <span
         className={`source-badge ${row.isTestStation ? 'test' : 'sensor'}`}
-        title={row.stationName || undefined}
+        title={[row.isTestStation ? t('history.sourceTest') : t('history.sourceSensor'), row.stationName].filter(Boolean).join(' · ')}
       >
-        <Cpu size={11} /> {row.isTestStation ? t('history.sourceTest') : t('history.sourceSensor')}
+        <Cpu size={11} /> <span className="src-text">{row.isTestStation ? t('history.sourceTest') : t('history.sourceSensor')}</span>
       </span>
     );
   };
@@ -453,6 +256,79 @@ export default function HistoryView() {
         >
           <Trash2 size={14} />
         </button>
+      </div>
+    );
+  };
+
+  // ตารางของแต่ละบ่อ (ใช้ร่วมกันทั้งสองฝั่ง)
+  const renderSection = (mode) => {
+    const isAfter = mode === 'after';
+    const rows = isAfter ? afterPageRows : beforePageRows;
+    const total = isAfter ? afterViewData.length : beforeViewData.length;
+    const phColor = isAfter ? (isLight ? '#0284c7' : '#38bdf8') : (isLight ? '#d97706' : '#f59e0b');
+    const doColor = isAfter ? (isLight ? '#0d9488' : '#2dd4bf') : (isLight ? '#ea580c' : '#fb923c');
+    return (
+      <div className="history-section">
+        <h2 className="dashboard-section-title">
+          <span className={`section-tag ${mode}`}>{t(isAfter ? 'section.set1' : 'section.set2')}</span>
+          <span className="section-hint">({total})</span>
+          <span className="section-rule" />
+        </h2>
+        <div className="glass-card table-card">
+          <h3>{t('history.dataLogs')}</h3>
+          <div className="table-responsive">
+            <table>
+              <thead>
+                <tr>
+                  <th>Timestamp</th>
+                  {isDaily && <th>{t('history.source')}</th>}
+                  <th>pH</th>
+                  <th>DO</th>
+                  <th>SS</th>
+                  <th>Nitrite</th>
+                  <th>Nitrate</th>
+                  <th>Phos.</th>
+                  <th>Level (In/Out)</th>
+                  {showActionsCol && <th>{t('history.actions')}</th>}
+                </tr>
+              </thead>
+              <tbody>
+                {rows.length === 0 ? (
+                  <tr>
+                    <td
+                      colSpan={8 + (isDaily ? 1 : 0) + (showActionsCol ? 1 : 0)}
+                      style={{ textAlign: 'center', color: 'var(--text-muted)' }}
+                    >
+                      {t('history.empty')}
+                    </td>
+                  </tr>
+                ) : (
+                  rows.map((row) => (
+                    <tr key={row.id}>
+                      <td>{renderStamp(row.label)}</td>
+                      {isDaily && <td>{renderSourceBadge(row)}</td>}
+                      <td><span style={{ color: phColor, fontWeight: 600 }}>{row.ph}</span></td>
+                      <td><span style={{ color: doColor, fontWeight: 600 }}>{row.do}</span></td>
+                      <td>{row.ss}</td>
+                      <td>{row.nitrite}</td>
+                      <td>{row.nitrate}</td>
+                      <td>{row.phosphate}</td>
+                      <td>{row.levelIn} / {row.levelOut}</td>
+                      {showActionsCol && <td>{renderActionButtons(row)}</td>}
+                    </tr>
+                  ))
+                )}
+              </tbody>
+            </table>
+          </div>
+          <PaginationBar
+            page={isAfter ? afterPage : beforePage}
+            totalItems={total}
+            pageSize={PAGE_SIZE}
+            onPageChange={isAfter ? setAfterPage : setBeforePage}
+            t={t}
+          />
+        </div>
       </div>
     );
   };
@@ -544,138 +420,20 @@ export default function HistoryView() {
         </div>
       </form>
 
-      {/* SECTION 1: หลังบำบัด */}
-      <div className="history-section">
-        <h2 className="dashboard-section-title">
-          <span className="section-tag after">{t('section.set1')}</span>
-          <span className="section-hint">({afterViewData.length})</span>
-          <span className="section-rule" />
-        </h2>
-        <div className="glass-card chart-card">
-          <canvas ref={chartAfterRef} />
-        </div>
-        <div className="glass-card table-card">
-          <h3>{t('history.dataLogs')}</h3>
-          <div className="table-responsive">
-            <table>
-              <thead>
-                <tr>
-                  <th>Timestamp</th>
-                  {isDaily && <th>{t('history.source')}</th>}
-                  <th>pH</th>
-                  <th>DO</th>
-                  <th>SS</th>
-                  <th>Nitrite</th>
-                  <th>Nitrate</th>
-                  <th>Phos.</th>
-                  <th>Level (In/Out)</th>
-                  {showActionsCol && <th>{t('history.actions')}</th>}
-                </tr>
-              </thead>
-              <tbody>
-                {afterPageRows.length === 0 ? (
-                  <tr>
-                    <td
-                      colSpan={8 + (isDaily ? 1 : 0) + (showActionsCol ? 1 : 0)}
-                      style={{ textAlign: 'center', color: 'var(--text-muted)' }}
-                    >
-                      {t('history.empty')}
-                    </td>
-                  </tr>
-                ) : (
-                  afterPageRows.map((row) => (
-                    <tr key={row.id}>
-                      <td>{row.label}</td>
-                      {isDaily && <td>{renderSourceBadge(row)}</td>}
-                      <td><span style={{ color: isLight ? '#0284c7' : '#38bdf8', fontWeight: 600 }}>{row.ph}</span></td>
-                      <td><span style={{ color: isLight ? '#0d9488' : '#2dd4bf', fontWeight: 600 }}>{row.do}</span></td>
-                      <td>{row.ss}</td>
-                      <td>{row.nitrite}</td>
-                      <td>{row.nitrate}</td>
-                      <td>{row.phosphate}</td>
-                      <td>{row.levelIn} / {row.levelOut}</td>
-                      {showActionsCol && <td>{renderActionButtons(row)}</td>}
-                    </tr>
-                  ))
-                )}
-              </tbody>
-            </table>
-          </div>
-          <PaginationBar
-            page={afterPage}
-            totalItems={afterViewData.length}
-            pageSize={PAGE_SIZE}
-            onPageChange={setAfterPage}
-            t={t}
-          />
-        </div>
-      </div>
+      {/* กราฟแนวโน้ม: เลือกบ่อก่อน / บ่อหลัง / เปรียบเทียบ */}
+      <PondTrendChart
+        afterData={afterViewData}
+        beforeData={beforeViewData}
+        viewMode={historyViewMode}
+        language={language}
+        theme={theme}
+        t={t}
+      />
 
-      {/* SECTION 2: ก่อนบำบัด */}
-      <div className="history-section">
-        <h2 className="dashboard-section-title">
-          <span className="section-tag before">{t('section.set2')}</span>
-          <span className="section-hint">({beforeViewData.length})</span>
-          <span className="section-rule" />
-        </h2>
-        <div className="glass-card chart-card">
-          <canvas ref={chartBeforeRef} />
-        </div>
-        <div className="glass-card table-card">
-          <h3>{t('history.dataLogs')}</h3>
-          <div className="table-responsive">
-            <table>
-              <thead>
-                <tr>
-                  <th>Timestamp</th>
-                  {isDaily && <th>{t('history.source')}</th>}
-                  <th>pH</th>
-                  <th>DO</th>
-                  <th>SS</th>
-                  <th>Nitrite</th>
-                  <th>Nitrate</th>
-                  <th>Phos.</th>
-                  <th>Level (In/Out)</th>
-                  {showActionsCol && <th>{t('history.actions')}</th>}
-                </tr>
-              </thead>
-              <tbody>
-                {beforePageRows.length === 0 ? (
-                  <tr>
-                    <td
-                      colSpan={8 + (isDaily ? 1 : 0) + (showActionsCol ? 1 : 0)}
-                      style={{ textAlign: 'center', color: 'var(--text-muted)' }}
-                    >
-                      {t('history.empty')}
-                    </td>
-                  </tr>
-                ) : (
-                  beforePageRows.map((row) => (
-                    <tr key={row.id}>
-                      <td>{row.label}</td>
-                      {isDaily && <td>{renderSourceBadge(row)}</td>}
-                      <td><span style={{ color: isLight ? '#d97706' : '#f59e0b', fontWeight: 600 }}>{row.ph}</span></td>
-                      <td><span style={{ color: isLight ? '#ea580c' : '#fb923c', fontWeight: 600 }}>{row.do}</span></td>
-                      <td>{row.ss}</td>
-                      <td>{row.nitrite}</td>
-                      <td>{row.nitrate}</td>
-                      <td>{row.phosphate}</td>
-                      <td>{row.levelIn} / {row.levelOut}</td>
-                      {showActionsCol && <td>{renderActionButtons(row)}</td>}
-                    </tr>
-                  ))
-                )}
-              </tbody>
-            </table>
-          </div>
-          <PaginationBar
-            page={beforePage}
-            totalItems={beforeViewData.length}
-            pageSize={PAGE_SIZE}
-            onPageChange={setBeforePage}
-            t={t}
-          />
-        </div>
+      {/* ตารางบันทึกข้อมูล: ก่อนบำบัด (ซ้าย) | หลังบำบัด (ขวา) เรียงเหมือนกราฟเปรียบเทียบ */}
+      <div className="history-split">
+        {renderSection('before')}
+        {renderSection('after')}
       </div>
 
       <ManualEditModal

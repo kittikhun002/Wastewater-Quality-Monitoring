@@ -9,7 +9,7 @@ export default defineConfig({
     open: false,
   },
   optimizeDeps: {
-    include: ['react', 'react-dom', 'lucide-react', 'chart.js', '@supabase/supabase-js'],
+    include: ['react', 'react-dom', 'lucide-react', 'chart.js', '@supabase/supabase-js', 'three', 'three/examples/jsm/controls/OrbitControls.js', 'three/examples/jsm/environments/RoomEnvironment.js'],
   },
   build: {
     rollupOptions: {

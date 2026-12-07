@@ -1,8 +1,7 @@
 import React, { Suspense, lazy } from 'react';
 import { useApp } from './context/AppContext';
 import TopControls from './components/TopControls';
-import Sidebar from './components/Sidebar';
-import MobileHeader from './components/MobileHeader';
+import TopNav from './components/TopNav';
 import LoginView from './views/LoginView';
 
 const DashboardView = lazy(() => import('./views/DashboardView'));
@@ -11,6 +10,7 @@ const ManualEntryView = lazy(() => import('./views/ManualEntryView'));
 const DevicesView = lazy(() => import('./views/DevicesView'));
 const UsersView = lazy(() => import('./views/UsersView'));
 const LogsView = lazy(() => import('./views/LogsView'));
+const Pond3DView = lazy(() => import('./views/Pond3DView'));
 
 function ViewFallback() {
   return (
@@ -40,17 +40,14 @@ export default function App() {
         </>
       ) : (
         <section id="main-layout" className="view active">
-          <Sidebar />
+          <TopNav />
 
           <main className="content">
             <div className="content-inner">
-              <div className="topbar">
-                <MobileHeader />
-                <TopControls />
-              </div>
 
               <Suspense fallback={<ViewFallback />}>
                 {currentView === 'dashboard' && <DashboardView />}
+                {currentView === 'pond3d' && <Pond3DView />}
                 {currentView === 'history' && <HistoryView />}
                 {currentView === 'manual' && (!isViewer ? <ManualEntryView /> : <DashboardView />)}
                 {currentView === 'devices' && (isAdmin ? <DevicesView /> : <DashboardView />)}

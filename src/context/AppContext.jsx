@@ -126,7 +126,6 @@ export function AppProvider({ children }) {
 
   // Navigation
   const [currentView, setCurrentView] = useState('dashboard');
-  const [isSidebarOpen, setIsSidebarOpen] = useState(false);
 
   // Supabase metadata & refs
   const [hospitals, setHospitals] = useState([
@@ -304,10 +303,6 @@ export function AppProvider({ children }) {
 
   const toggleTheme = useCallback(() => {
     setTheme((prev) => (prev === 'dark' ? 'light' : 'dark'));
-  }, []);
-
-  const toggleSidebar = useCallback(() => {
-    setIsSidebarOpen((prev) => !prev);
   }, []);
 
   const addLog = useCallback(async (message, type = 'SYSTEM', persistToDb = true, actorOverride = null) => {
@@ -1427,9 +1422,6 @@ export function AppProvider({ children }) {
       logout,
       currentView,
       setCurrentView,
-      isSidebarOpen,
-      setIsSidebarOpen,
-      toggleSidebar,
       historyData,
       addHistoryRecord,
       updateHistoryRecord,
@@ -1477,8 +1469,6 @@ export function AppProvider({ children }) {
       completePasswordReset,
       logout,
       currentView,
-      isSidebarOpen,
-      toggleSidebar,
       historyData,
       addHistoryRecord,
       updateHistoryRecord,
