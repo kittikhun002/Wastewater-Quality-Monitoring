@@ -1,12 +1,23 @@
 import React, { useState, useMemo, useEffect, useRef } from 'react';
-import { Clock, Cpu, Calendar, History, ArrowRight, CheckCircle2, RotateCcw } from 'lucide-react';
+import {
+  Clock,
+  Cpu,
+  History,
+  ArrowRight,
+  CheckCircle2,
+  RotateCcw,
+  Search,
+} from 'lucide-react';
 import { useApp } from '../context/AppContext';
 import {
   buildSensorManualPairMap,
+  getProcessedHistoryViewData,
   formatHistoryTimestamp,
   formatRelativeTime,
   toHistoryNumber,
 } from '../utils/calculations';
+import HistoryDataTables from '../components/HistoryDataTables';
+import ManualEditModal from '../components/ManualEditModal';
 import config from '../config';
 
 const FIELD_DEFINITIONS = {
@@ -22,26 +33,13 @@ const FIELD_DEFINITIONS = {
 
 const FIELD_KEYS = Object.keys(FIELD_DEFINITIONS);
 
-function toLocalDateTimeInput(date = new Date()) {
-  const pad = (n) => String(n).padStart(2, '0');
-  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}T${pad(date.getHours())}:${pad(date.getMinutes())}`;
-}
-
-function isSameLocalDate(timestamp, dateStr) {
-  if (!dateStr) return true;
-  const d = new Date(timestamp);
-  if (Number.isNaN(d.getTime())) return false;
-  const pad = (n) => String(n).padStart(2, '0');
-  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}` === dateStr;
-}
-
-function buildInitialFields({ timingMode, mode, selectedSensor, existingManual }) {
+function buildInitialFields({ mode, latestSensor, existingManual }) {
   const isBefore = mode === 'before';
   const next = {};
 
-  if (timingMode === 'sensor' && selectedSensor) {
-    const sensorPh = isBefore ? selectedSensor.postPh : selectedSensor.ph;
-    const sensorDo = isBefore ? selectedSensor.postDo : selectedSensor.do;
+  if (latestSensor) {
+    const sensorPh = isBefore ? latestSensor.postPh : latestSensor.ph;
+    const sensorDo = isBefore ? latestSensor.postDo : latestSensor.do;
     const hasSensorPh = toHistoryNumber(sensorPh) !== null;
     const hasSensorDo = toHistoryNumber(sensorDo) !== null;
 
@@ -87,94 +85,73 @@ export default function ManualEntryView() {
   const {
     t,
     language,
+    theme,
     historyData,
     sensorHistory,
     manualHistory,
     queryHistoryDateRange,
     addHistoryRecord,
     updateHistoryRecord,
+    deleteHistoryRecord,
     setCurrentView,
   } = useApp();
 
+  // Top form states (always auto-matches latest sensor reading of active mode)
   const [mode, setMode] = useState('after'); // 'before' | 'after'
-  const [timingMode, setTimingMode] = useState('sensor'); // 'sensor' | 'custom'
-  const [filterDate, setFilterDate] = useState('');
-  const [datedData, setDatedData] = useState(null); // { sensorData, manualData } | null
-  const [isLoadingDate, setIsLoadingDate] = useState(false);
-  const [selectedSensorId, setSelectedSensorId] = useState(null);
-  const [customDateTime, setCustomDateTime] = useState(() => toLocalDateTimeInput());
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [savedNotice, setSavedNotice] = useState('');
   const isDirtyRef = useRef(false);
   const isBefore = mode === 'before';
 
-  // Available non-test sensor readings for the active mode (filtered by date if selected)
-  const sensorOptions = useMemo(() => {
-    const rawPool = datedData
-      ? datedData.sensorData
-      : config.isMockEnabled
-        ? historyData.filter((r) => r && !r.isManual)
-        : sensorHistory;
+  // Bottom editable split tables states
+  const [tableStartDate, setTableStartDate] = useState('');
+  const [tableEndDate, setTableEndDate] = useState('');
+  const [appliedStartDate, setAppliedStartDate] = useState('');
+  const [appliedEndDate, setAppliedEndDate] = useState('');
+  const [tableRangedHistory, setTableRangedHistory] = useState(null);
+  const [isTableFiltering, setIsTableFiltering] = useState(false);
+  const [tableSourceFilter, setTableSourceFilter] = useState('all'); // 'all' | 'sensor' | 'manual'
+  const [modalState, setModalState] = useState(null); // { editingRecord, sensorContext } | null
 
-    return rawPool
-      .filter((r) => r && !r.isTestStation && r.mode === mode && isSameLocalDate(r.timestamp, filterDate))
-      .sort((a, b) => (Date.parse(b?.timestamp) || 0) - (Date.parse(a?.timestamp) || 0));
-  }, [datedData, historyData, sensorHistory, mode, filterDate]);
+  // Latest non-test sensor reading for the active mode
+  const latestSensor = useMemo(() => {
+    const pool = config.isMockEnabled
+      ? historyData.filter((r) => r && !r.isManual)
+      : sensorHistory;
 
-  // Manual records pool matching the active dataset (live or date-filtered)
-  const manualPool = useMemo(() => {
-    const rawPool = datedData
-      ? datedData.manualData
-      : config.isMockEnabled
-        ? historyData.filter((r) => r && r.isManual)
-        : manualHistory;
-
-    return rawPool.filter((r) => r && r.isManual && r.mode === mode);
-  }, [datedData, historyData, manualHistory, mode]);
-
-  // Map every sensor option to its paired manual lab record (if already recorded)
-  const pairedManualBySensorId = useMemo(() => {
-    const { bySensorId } = buildSensorManualPairMap(sensorOptions, manualPool);
-    return bySensorId;
-  }, [sensorOptions, manualPool]);
-
-  // Selected sensor slot (defaults to latest available reading in sensorOptions)
-  const selectedSensor = useMemo(() => {
-    if (sensorOptions.length === 0) return null;
-    if (selectedSensorId) {
-      const matched = sensorOptions.find((s) => s.id === selectedSensorId);
-      if (matched) return matched;
+    let best = null;
+    let bestTs = -Infinity;
+    for (const r of pool) {
+      if (!r || r.isTestStation || r.mode !== mode) continue;
+      const ts = Date.parse(r.timestamp);
+      if (Number.isFinite(ts) && ts > bestTs) {
+        bestTs = ts;
+        best = r;
+      }
     }
-    return sensorOptions[0];
-  }, [sensorOptions, selectedSensorId]);
+    return best;
+  }, [historyData, sensorHistory, mode]);
 
-  const existingPairedManual = selectedSensor
-    ? pairedManualBySensorId.get(selectedSensor.id) || null
-    : null;
-
-  const isLatestSelected = Boolean(
-    selectedSensor && !filterDate && sensorOptions[0]?.id === selectedSensor.id
-  );
-
-  // Stay in 'sensor' tab when user chose a date (even if that date has 0 readings) so they can adjust the date
-  const hasAnySensorEver = useMemo(() => {
-    if (filterDate) return true;
-    return sensorOptions.length > 0;
-  }, [filterDate, sensorOptions.length]);
-
-  const effectiveTimingMode = timingMode === 'sensor' && hasAnySensorEver ? 'sensor' : 'custom';
+  // Check if latest sensor reading already has a paired manual lab record
+  const existingPairedManual = useMemo(() => {
+    if (!latestSensor) return null;
+    const pool = (config.isMockEnabled ? historyData : manualHistory).filter(
+      (r) => r && r.isManual && r.mode === mode
+    );
+    const { bySensorId } = buildSensorManualPairMap([latestSensor], pool);
+    return bySensorId.get(latestSensor.id) || null;
+  }, [latestSensor, historyData, manualHistory, mode]);
 
   const [fields, setFields] = useState(() =>
     buildInitialFields({
-      timingMode: effectiveTimingMode,
       mode,
-      selectedSensor,
+      latestSensor,
       existingManual: existingPairedManual,
     })
   );
 
-  // Sync form defaults when mode / timingMode / selected timestamp / paired manual changes without wiping unsaved edits
-  const syncSignature = `${effectiveTimingMode}|${mode}|${selectedSensor?.id || 'none'}|${existingPairedManual?.id || 'new'}`;
+  // Sync form defaults when mode / latest sensor / paired manual changes without wiping unsaved edits
+  const syncSignature = `${mode}|${latestSensor?.id || 'none'}|${existingPairedManual?.id || 'new'}`;
   const lastSyncedRef = useRef(syncSignature);
 
   useEffect(() => {
@@ -183,78 +160,63 @@ export default function ManualEntryView() {
     lastSyncedRef.current = syncSignature;
     setFields(
       buildInitialFields({
-        timingMode: effectiveTimingMode,
         mode,
-        selectedSensor,
+        latestSensor,
         existingManual: existingPairedManual,
       })
     );
-  }, [syncSignature, effectiveTimingMode, mode, selectedSensor, existingPairedManual]);
+  }, [syncSignature, mode, latestSensor, existingPairedManual]);
 
-  const sensorPhVal = selectedSensor ? (isBefore ? selectedSensor.postPh : selectedSensor.ph) : '-';
-  const sensorDoVal = selectedSensor ? (isBefore ? selectedSensor.postDo : selectedSensor.do) : '-';
+  // Bottom split tables processed data
+  const tableFilters = useMemo(
+    () => ({
+      startDate: appliedStartDate || null,
+      endDate: appliedEndDate || null,
+      source: tableSourceFilter,
+      includeTestStations: false,
+    }),
+    [appliedStartDate, appliedEndDate, tableSourceFilter]
+  );
+
+  const tableDataset = tableRangedHistory !== null ? tableRangedHistory : historyData;
+
+  const tableBeforeData = useMemo(
+    () => getProcessedHistoryViewData(tableDataset, 'before', 'daily', language, tableFilters),
+    [tableDataset, language, tableFilters]
+  );
+
+  const tableAfterData = useMemo(
+    () => getProcessedHistoryViewData(tableDataset, 'after', 'daily', language, tableFilters),
+    [tableDataset, language, tableFilters]
+  );
+
+  const tableResetKey = `${appliedStartDate}|${appliedEndDate}|${tableSourceFilter}`;
+
+  const sensorPhVal = latestSensor ? (isBefore ? latestSensor.postPh : latestSensor.ph) : '-';
+  const sensorDoVal = latestSensor ? (isBefore ? latestSensor.postDo : latestSensor.do) : '-';
   const hasSensorPh = toHistoryNumber(sensorPhVal) !== null;
   const hasSensorDo = toHistoryNumber(sensorDoVal) !== null;
+
+  const syncTableCacheOnUpsert = (savedRecord, isEdit) => {
+    if (!savedRecord || tableRangedHistory === null) return;
+    setTableRangedHistory((prev) => {
+      if (!prev) return prev;
+      return isEdit
+        ? prev.map((item) => (item.id === savedRecord.id ? savedRecord : item))
+        : [savedRecord, ...prev.filter((item) => item.id !== savedRecord.id)];
+    });
+  };
+
+  const syncTableCacheOnDelete = (deletedId) => {
+    if (!deletedId || tableRangedHistory === null) return;
+    setTableRangedHistory((prev) => (prev ? prev.filter((item) => item.id !== deletedId) : prev));
+  };
 
   const handleModeChange = (e) => {
     const nextMode = e.target.value;
     isDirtyRef.current = false;
     setSavedNotice('');
-    setSelectedSensorId(null);
     setMode(nextMode);
-  };
-
-  const handleTimingModeChange = (nextTimingMode) => {
-    isDirtyRef.current = false;
-    setSavedNotice('');
-    if (nextTimingMode === 'custom') {
-      setCustomDateTime(toLocalDateTimeInput());
-    }
-    setTimingMode(nextTimingMode);
-  };
-
-  const handleFilterDateChange = async (nextDate) => {
-    isDirtyRef.current = false;
-    setSavedNotice('');
-    setFilterDate(nextDate);
-    setSelectedSensorId(null);
-
-    if (!nextDate) {
-      setDatedData(null);
-      return;
-    }
-
-    if (!config.isMockEnabled) {
-      setIsLoadingDate(true);
-      try {
-        const res = await queryHistoryDateRange({
-          startDate: nextDate,
-          endDate: nextDate,
-        });
-        if (res && !res.error) {
-          setDatedData({
-            sensorData: res.sensorData || [],
-            manualData: res.manualData || [],
-          });
-        }
-      } finally {
-        setIsLoadingDate(false);
-      }
-    }
-  };
-
-  const handleSelectSensorTimestamp = (e) => {
-    isDirtyRef.current = false;
-    setSavedNotice('');
-    setSelectedSensorId(e.target.value || null);
-  };
-
-  const handleResetToLatest = () => {
-    isDirtyRef.current = false;
-    setSavedNotice('');
-    setFilterDate('');
-    setDatedData(null);
-    setSelectedSensorId(null);
   };
 
   const updateVal = (key, val) => {
@@ -280,9 +242,8 @@ export default function ManualEntryView() {
     setSavedNotice('');
     setFields(
       buildInitialFields({
-        timingMode: effectiveTimingMode,
         mode,
-        selectedSensor,
+        latestSensor,
         existingManual: existingPairedManual,
       })
     );
@@ -292,39 +253,17 @@ export default function ManualEntryView() {
     e.preventDefault();
     if (isSubmitting) return;
 
-    if (effectiveTimingMode === 'sensor' && !selectedSensor) {
-      alert(t('manual.noSensorOnDate'));
-      return;
-    }
-
     const activeKeys = FIELD_KEYS.filter((key) => fields[key].save);
     if (activeKeys.length === 0) {
       alert(t('alert.selectOne'));
       return;
     }
 
-    let resolvedTimestamp = new Date().toISOString();
-    let linkedStationId = null;
-    let linkedSensorRecordId = null;
-
-    if (effectiveTimingMode === 'sensor' && selectedSensor) {
-      resolvedTimestamp = selectedSensor.timestamp;
-      linkedStationId = selectedSensor.stationId ?? null;
-      linkedSensorRecordId = selectedSensor.recordId ?? null;
-    } else {
-      const parsedCustom = customDateTime ? new Date(customDateTime) : new Date();
-      if (Number.isNaN(parsedCustom.getTime())) {
-        alert(t('manual.invalidTimestamp'));
-        return;
-      }
-      resolvedTimestamp = parsedCustom.toISOString();
-    }
-
     const newRecord = {
       mode,
-      timestamp: resolvedTimestamp,
-      stationId: linkedStationId,
-      sensorRecordId: linkedSensorRecordId,
+      timestamp: latestSensor?.timestamp || new Date().toISOString(),
+      stationId: latestSensor?.stationId ?? null,
+      sensorRecordId: latestSensor?.recordId ?? null,
       ph: '-',
       do: '-',
       ss: '-',
@@ -374,7 +313,7 @@ export default function ManualEntryView() {
 
     setIsSubmitting(true);
     try {
-      const isUpdatingExisting = Boolean(effectiveTimingMode === 'sensor' && existingPairedManual);
+      const isUpdatingExisting = Boolean(latestSensor && existingPairedManual);
       const result = isUpdatingExisting
         ? await updateHistoryRecord(existingPairedManual, newRecord)
         : await addHistoryRecord(newRecord);
@@ -384,36 +323,81 @@ export default function ManualEntryView() {
         return;
       }
 
-      // Keep local datedData synced if user is recording on a past filtered date
-      if (datedData && result.data) {
-        setDatedData((prev) => {
-          if (!prev) return prev;
-          const nextManuals = isUpdatingExisting
-            ? prev.manualData.map((m) => (m.id === result.data.id ? result.data : m))
-            : [result.data, ...prev.manualData.filter((m) => m.id !== result.data.id)];
-          return { ...prev, manualData: nextManuals };
-        });
-      }
-
+      syncTableCacheOnUpsert(result.data, isUpdatingExisting);
       isDirtyRef.current = false;
       const msgKey = isUpdatingExisting ? 'manual.updatedSuccess' : 'alert.savedCount';
       setSavedNotice(t(msgKey).replace('{count}', activeKeys.length));
-      if (!isUpdatingExisting && effectiveTimingMode === 'custom') {
-        setFields(
-          buildInitialFields({
-            timingMode: 'custom',
-            mode,
-            selectedSensor,
-            existingManual: null,
-          })
-        );
+
+      if (!latestSensor) {
+        setFields(buildInitialFields({ mode, latestSensor: null, existingManual: null }));
       }
     } finally {
       setIsSubmitting(false);
     }
   };
 
-  const isUpdatingSelected = Boolean(effectiveTimingMode === 'sensor' && existingPairedManual);
+  // Bottom split table filter & modal handlers
+  const handleApplyTableFilter = async (e) => {
+    e.preventDefault();
+    if (tableStartDate && tableEndDate && tableStartDate > tableEndDate) {
+      alert(t('history.invalidDateRange'));
+      return;
+    }
+    setAppliedStartDate(tableStartDate);
+    setAppliedEndDate(tableEndDate);
+
+    if (!tableStartDate && !tableEndDate) {
+      setTableRangedHistory(null);
+      return;
+    }
+
+    if (!config.isMockEnabled) {
+      setIsTableFiltering(true);
+      try {
+        const res = await queryHistoryDateRange({
+          startDate: tableStartDate || null,
+          endDate: tableEndDate || null,
+        });
+        if (res?.data !== null) {
+          setTableRangedHistory(res.data);
+        }
+      } finally {
+        setIsTableFiltering(false);
+      }
+    }
+  };
+
+  const handleResetTableFilters = () => {
+    setTableStartDate('');
+    setTableEndDate('');
+    setAppliedStartDate('');
+    setAppliedEndDate('');
+    setTableRangedHistory(null);
+    setTableSourceFilter('all');
+  };
+
+  const handleDeleteManual = async (row) => {
+    const targetManual = row?.manualRecord || (row?.isManual ? row.rawRecord : null);
+    if (!targetManual) return;
+    const confirmMsg = row.isCombined
+      ? t('history.deleteCombinedLabConfirm')
+      : t('history.deleteManualConfirm');
+    if (!window.confirm(confirmMsg)) return;
+    const result = await deleteHistoryRecord(targetManual);
+    if (!result?.ok) {
+      alert(t('alert.deleteFailed'));
+      return;
+    }
+    isDirtyRef.current = false;
+    syncTableCacheOnDelete(targetManual.id);
+  };
+
+  const handleModalSaved = (savedRecord, actionType) => {
+    isDirtyRef.current = false;
+    syncTableCacheOnUpsert(savedRecord, actionType !== 'add');
+  };
+
+  const isUpdatingLatest = Boolean(latestSensor && existingPairedManual);
 
   return (
     <div id="manual-view" className="page-section active">
@@ -465,151 +449,43 @@ export default function ManualEntryView() {
               </select>
             </div>
 
-            {/* Timing Mode Selector & Sensor History Picker */}
-            <div className="form-group full-row">
-              <label>{t('manual.timestampModeLabel')}</label>
-              <div className="timing-mode-tabs">
-                <button
-                  type="button"
-                  className={`timing-tab ${effectiveTimingMode === 'sensor' ? 'active' : ''}`}
-                  onClick={() => handleTimingModeChange('sensor')}
-                  disabled={!hasAnySensorEver}
-                >
-                  <Cpu size={15} />
-                  <span>{t('manual.selectSensorHistory')}</span>
-                </button>
-                <button
-                  type="button"
-                  className={`timing-tab ${effectiveTimingMode === 'custom' ? 'active' : ''}`}
-                  onClick={() => handleTimingModeChange('custom')}
-                >
-                  <Calendar size={15} />
-                  <span>{t('manual.customTimestamp')}</span>
-                </button>
-              </div>
-
-              {effectiveTimingMode === 'sensor' ? (
-                <div className="sensor-history-picker">
-                  <div className="sensor-picker-controls">
-                    <div className="sensor-picker-date">
-                      <label htmlFor="manual-history-date">{t('manual.filterByDate')}</label>
-                      <div className="sensor-date-input-row">
-                        <input
-                          id="manual-history-date"
-                          type="date"
-                          value={filterDate}
-                          onChange={(e) => handleFilterDateChange(e.target.value)}
-                          className="glass-input"
-                        />
-                        {(filterDate || !isLatestSelected) && (
-                          <button
-                            type="button"
-                            className="btn btn-ghost sensor-reset-btn"
-                            onClick={handleResetToLatest}
-                            title={t('manual.backToLatest')}
-                          >
-                            <RotateCcw size={14} />
-                            <span>{t('manual.latestShort')}</span>
-                          </button>
-                        )}
-                      </div>
-                    </div>
-
-                    <div className="sensor-picker-slot">
-                      <label htmlFor="manual-sensor-slot">
-                        {t('manual.chooseSensorTime')} ({sensorOptions.length})
-                      </label>
-                      <select
-                        id="manual-sensor-slot"
-                        value={selectedSensor?.id || ''}
-                        onChange={handleSelectSensorTimestamp}
-                        disabled={isLoadingDate || sensorOptions.length === 0}
-                        className="glass-input"
-                      >
-                        {isLoadingDate ? (
-                          <option value="">{t('login.processing')}</option>
-                        ) : sensorOptions.length === 0 ? (
-                          <option value="">{t('manual.noSensorOnDate')}</option>
-                        ) : (
-                          sensorOptions.map((s, idx) => {
-                            const sPh = isBefore ? s.postPh : s.ph;
-                            const sDo = isBefore ? s.postDo : s.do;
-                            const hasLab = pairedManualBySensorId.has(s.id);
-                            const timeLabel = formatHistoryTimestamp(s.timestamp, language);
-                            const latestTag = !filterDate && idx === 0 ? ` (${t('manual.latestShort')})` : '';
-                            const statusTag = hasLab
-                              ? ` · ✓ ${t('manual.slotFilled')}`
-                              : ` · ${t('manual.slotEmpty')}`;
-                            return (
-                              <option key={s.id} value={s.id}>
-                                {`${timeLabel}${latestTag} — pH ${sPh}, DO ${sDo}${statusTag}`}
-                              </option>
-                            );
-                          })
-                        )}
-                      </select>
-                    </div>
+            {latestSensor && (
+              <div className="form-group full-row">
+                <div className="sensor-link-banner" style={{ marginBottom: 0 }}>
+                  <div className="sensor-link-row">
+                    <span className={`section-tag ${mode}`}>
+                      {mode === 'after' ? t('section.set1') : t('section.set2')}
+                    </span>
+                    <span className="sensor-link-time">
+                      <Clock size={14} />
+                      <strong>{formatHistoryTimestamp(latestSensor.timestamp, language)}</strong>
+                      <span className="sensor-link-rel">
+                        ({formatRelativeTime(latestSensor.timestamp, language)})
+                      </span>
+                    </span>
+                    {latestSensor.stationName && (
+                      <span className="sensor-link-station">
+                        <Cpu size={13} />
+                        {latestSensor.stationName}
+                      </span>
+                    )}
                   </div>
-
-                  {selectedSensor ? (
-                    <div className="sensor-link-banner" style={{ marginTop: 10, marginBottom: 0 }}>
-                      <div className="sensor-link-row">
-                        <span className={`section-tag ${mode}`}>
-                          {mode === 'after' ? t('section.set1') : t('section.set2')}
-                        </span>
-                        <span className="sensor-link-time">
-                          <Clock size={14} />
-                          <strong>{formatHistoryTimestamp(selectedSensor.timestamp, language)}</strong>
-                          <span className="sensor-link-rel">
-                            ({formatRelativeTime(selectedSensor.timestamp, language)})
-                          </span>
-                        </span>
-                        {selectedSensor.stationName && (
-                          <span className="sensor-link-station">
-                            <Cpu size={13} />
-                            {selectedSensor.stationName}
-                          </span>
-                        )}
-                      </div>
-                      <div className="sensor-link-values">
-                        <span>{t('manual.sensorRefValues')}:</span>
-                        <strong>pH {hasSensorPh ? Number(sensorPhVal).toFixed(2) : '-'}</strong>
-                        <span>·</span>
-                        <strong>DO {hasSensorDo ? `${Number(sensorDoVal).toFixed(2)} mg/L` : '-'}</strong>
-                        {isUpdatingSelected && (
-                          <span className="sensor-link-pill updating">{t('manual.alreadyRecordedBadge')}</span>
-                        )}
-                      </div>
-                    </div>
-                  ) : (
-                    <p className="custom-time-note" style={{ marginTop: 8 }}>
-                      {t('manual.noSensorOnDate')}
-                    </p>
-                  )}
+                  <div className="sensor-link-values">
+                    <span>{t('manual.sensorRefValues')}:</span>
+                    <strong>pH {hasSensorPh ? Number(sensorPhVal).toFixed(2) : '-'}</strong>
+                    <span>·</span>
+                    <strong>DO {hasSensorDo ? `${Number(sensorDoVal).toFixed(2)} mg/L` : '-'}</strong>
+                    {isUpdatingLatest && (
+                      <span className="sensor-link-pill updating">{t('manual.alreadyRecordedBadge')}</span>
+                    )}
+                  </div>
                 </div>
-              ) : (
-                <div className="custom-time-box">
-                  {!hasAnySensorEver && timingMode === 'sensor' && (
-                    <p className="custom-time-note">{t('manual.noSensorAvailable')}</p>
-                  )}
-                  <input
-                    id="manual-custom-datetime"
-                    type="datetime-local"
-                    value={customDateTime}
-                    onChange={(e) => {
-                      isDirtyRef.current = true;
-                      setCustomDateTime(e.target.value);
-                    }}
-                    required
-                    className="glass-input"
-                  />
-                </div>
-              )}
-            </div>
+              </div>
+            )}
 
             {FIELD_KEYS.map((key) => {
               const field = fields[key];
-              const isSensorParam = effectiveTimingMode === 'sensor' && selectedSensor && (key === 'ph' || key === 'do');
+              const isSensorParam = Boolean(latestSensor) && (key === 'ph' || key === 'do');
               const sensorRefVal = key === 'ph' ? sensorPhVal : sensorDoVal;
               const hasSensorRef = key === 'ph' ? hasSensorPh : hasSensorDo;
               const placeholderText = isSensorParam && hasSensorRef
@@ -651,32 +527,99 @@ export default function ManualEntryView() {
             <button type="button" className="btn btn-ghost" onClick={handleReset}>
               {t('manual.reset')}
             </button>
-            <button
-              type="submit"
-              className="btn btn-primary"
-              disabled={isSubmitting || (effectiveTimingMode === 'sensor' && !selectedSensor)}
-            >
-              {isUpdatingSelected ? t('manual.updateSelectedRecord') : t('manual.saveRecord')}
+            <button type="submit" className="btn btn-primary" disabled={isSubmitting}>
+              {isUpdatingLatest ? t('manual.updateLatestRecord') : t('manual.saveRecord')}
             </button>
           </div>
         </form>
       </div>
 
-      {/* Shortcut to History for table-view recording/editing */}
-      <div className="glass-card manual-history-shortcut">
-        <div className="manual-shortcut-text">
-          <History size={18} />
-          <span>{t('manual.historyShortcutHint')}</span>
+      {/* Editable split tables (Before | After) */}
+      <section className="manual-tables-section">
+        <div className="manual-tables-header">
+          <div>
+            <h2>{t('manual.tableSectionTitle')}</h2>
+            <p>{t('manual.tableSectionHint')}</p>
+          </div>
         </div>
-        <button
-          type="button"
-          className="btn btn-ghost"
-          onClick={() => setCurrentView('history')}
-        >
-          <span>{t('manual.goToHistory')}</span>
-          <ArrowRight size={15} />
-        </button>
-      </div>
+
+        <form className="glass-card history-filter-bar" onSubmit={handleApplyTableFilter}>
+          <div className="filter-field">
+            <label htmlFor="manual-table-start-date">{t('history.startDate')}</label>
+            <input
+              id="manual-table-start-date"
+              type="date"
+              value={tableStartDate}
+              onChange={(e) => setTableStartDate(e.target.value)}
+              className="glass-input filter-input"
+            />
+          </div>
+
+          <div className="filter-field">
+            <label htmlFor="manual-table-end-date">{t('history.endDate')}</label>
+            <input
+              id="manual-table-end-date"
+              type="date"
+              value={tableEndDate}
+              onChange={(e) => setTableEndDate(e.target.value)}
+              className="glass-input filter-input"
+            />
+          </div>
+
+          <div className="filter-field">
+            <label htmlFor="manual-table-source-filter">{t('history.source')}</label>
+            <select
+              id="manual-table-source-filter"
+              value={tableSourceFilter}
+              onChange={(e) => setTableSourceFilter(e.target.value)}
+              className="glass-input filter-input"
+            >
+              <option value="all">{t('history.sourceAll')}</option>
+              <option value="sensor">{t('history.sourceSensor')}</option>
+              <option value="manual">{t('history.sourceManual')}</option>
+            </select>
+          </div>
+
+          <div className="filter-buttons">
+            <button type="submit" className="btn btn-primary" disabled={isTableFiltering}>
+              <Search size={15} /> {t('history.applyFilter')}
+            </button>
+            <button
+              type="button"
+              className="btn btn-ghost"
+              onClick={handleResetTableFilters}
+              disabled={isTableFiltering}
+            >
+              <RotateCcw size={15} /> {t('manual.reset')}
+            </button>
+          </div>
+        </form>
+
+        <HistoryDataTables
+          beforeData={tableBeforeData}
+          afterData={tableAfterData}
+          isDaily
+          editable
+          theme={theme}
+          t={t}
+          resetKey={tableResetKey}
+          onAddLab={(sensorRecord) =>
+            setModalState({ editingRecord: null, sensorContext: sensorRecord })
+          }
+          onEditManual={(manualRecord, sensorRecord) =>
+            setModalState({ editingRecord: manualRecord, sensorContext: sensorRecord })
+          }
+          onDeleteManual={handleDeleteManual}
+        />
+      </section>
+
+      <ManualEditModal
+        isOpen={Boolean(modalState)}
+        onClose={() => setModalState(null)}
+        editingRecord={modalState?.editingRecord || null}
+        sensorContext={modalState?.sensorContext || null}
+        onSaved={handleModalSaved}
+      />
     </div>
   );
 }
