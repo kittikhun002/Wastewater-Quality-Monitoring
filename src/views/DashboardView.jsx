@@ -7,6 +7,7 @@ import {
   RefreshCw,
   Clock,
   WifiOff,
+  ShieldCheck,
 } from 'lucide-react';
 import { useApp } from '../context/AppContext';
 import GaugeChart from '../components/GaugeChart';
@@ -63,6 +64,11 @@ export default function DashboardView() {
     devices,
     isRefreshing,
     refreshLiveData,
+    isAdmin,
+    mfaEnabled,
+    mfaBannerDismissed,
+    dismissMfaBanner,
+    setIsMfaModalOpen,
   } = useApp();
 
   // Extract all latest values for both "หลังบำบัด" & "ก่อนบำบัด" (excluding test stations)
@@ -203,6 +209,35 @@ export default function DashboardView() {
                   ? 'กรุณาให้เจ้าของ Supabase รันไฟล์ supabase_auth_setup.sql เพื่อเปิดสิทธิ์อ่านตาราง hospital, station และ measurement_data ให้ role authenticated'
                   : 'Please ask the Supabase owner to run supabase_auth_setup.sql to grant SELECT on hospital, station, and measurement_data to role authenticated.')
               : supabaseError.message}
+          </div>
+        </div>
+      )}
+
+      {/* Admin 2FA Recommendation Banner (Option A: dismissible prompt for admins without 2FA) */}
+      {!config.isMockEnabled && isAdmin && !mfaEnabled && !mfaBannerDismissed && (
+        <div className="mfa-recommend-banner" role="status">
+          <div className="mfa-recommend-left">
+            <ShieldCheck size={18} style={{ flexShrink: 0, color: 'var(--primary)' }} />
+            <div>
+              <strong>{t('mfa.adminBannerTitle')}</strong>
+              <p>{t('mfa.adminBannerDesc')}</p>
+            </div>
+          </div>
+          <div className="mfa-recommend-actions">
+            <button
+              type="button"
+              className="btn btn-primary"
+              onClick={() => setIsMfaModalOpen(true)}
+            >
+              {t('mfa.setupNow')}
+            </button>
+            <button
+              type="button"
+              className="btn btn-ghost"
+              onClick={dismissMfaBanner}
+            >
+              {t('mfa.later')}
+            </button>
           </div>
         </div>
       )}

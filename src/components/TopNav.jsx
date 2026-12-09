@@ -6,6 +6,7 @@ import {
   Settings,
   Users,
   Shield,
+  ShieldCheck,
   LogOut,
   Droplets,
   ChevronDown,
@@ -18,7 +19,19 @@ import config from '../config';
 
 // แถบเมนูด้านบนแบบแคปซูล (แทน sidebar เดิม)
 export default function TopNav() {
-  const { t, hospitalName, isAdmin, isViewer, currentView, setCurrentView, logout, pendingUsers, user } = useApp();
+  const {
+    t,
+    hospitalName,
+    isAdmin,
+    isViewer,
+    currentView,
+    setCurrentView,
+    logout,
+    pendingUsers,
+    user,
+    mfaEnabled,
+    setIsMfaModalOpen,
+  } = useApp();
   const [openMenu, setOpenMenu] = useState(null); // 'admin' | 'user' | 'mobile' | null
   const rootRef = useRef(null);
 
@@ -154,6 +167,22 @@ export default function TopNav() {
                 </div>
               </div>
               <div className="topnav-sep" />
+              {!config.isMockEnabled && (
+                <button
+                  type="button"
+                  className="topnav-menu-item"
+                  onClick={() => {
+                    setOpenMenu(null);
+                    setIsMfaModalOpen(true);
+                  }}
+                >
+                  <ShieldCheck size={16} style={{ color: mfaEnabled ? 'var(--ok, #10b981)' : undefined }} />
+                  <span>{t('mfa.menuLabel')}</span>
+                  <span className={`mfa-nav-pill ${mfaEnabled ? 'on' : 'off'}`}>
+                    {mfaEnabled ? t('mfa.on') : t('mfa.off')}
+                  </span>
+                </button>
+              )}
               <button type="button" className="topnav-menu-item danger" onClick={logout}>
                 <LogOut size={16} />
                 <span>{t('nav.logout')}</span>
@@ -186,6 +215,23 @@ export default function TopNav() {
             )}
           </nav>
           <div className="topnav-sep" />
+          {!config.isMockEnabled && (
+            <button
+              type="button"
+              className="topnav-menu-item"
+              style={{ marginBottom: 6 }}
+              onClick={() => {
+                setOpenMenu(null);
+                setIsMfaModalOpen(true);
+              }}
+            >
+              <ShieldCheck size={16} style={{ color: mfaEnabled ? 'var(--ok, #10b981)' : undefined }} />
+              <span>{t('mfa.menuLabel')}</span>
+              <span className={`mfa-nav-pill ${mfaEnabled ? 'on' : 'off'}`}>
+                {mfaEnabled ? t('mfa.on') : t('mfa.off')}
+              </span>
+            </button>
+          )}
           <div className="topnav-user">
             <span className="user-avatar">{displayName.charAt(0)}</span>
             <div className="user-meta">

@@ -2,6 +2,7 @@ import React, { Suspense, lazy } from 'react';
 import { useApp } from './context/AppContext';
 import TopControls from './components/TopControls';
 import TopNav from './components/TopNav';
+import TwoFactorModal from './components/TwoFactorModal';
 import LoginView from './views/LoginView';
 
 const DashboardView = lazy(() => import('./views/DashboardView'));
@@ -56,6 +57,7 @@ export default function App() {
               </Suspense>
             </div>
           </main>
+          <TwoFactorModal />
         </section>
       )}
     </div>

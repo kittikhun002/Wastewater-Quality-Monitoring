@@ -1,5 +1,5 @@
 import React, { useState, useEffect } from 'react';
-import { Droplets, Sparkles, Eye, EyeOff, ArrowLeft, CheckCircle2, AlertCircle } from 'lucide-react';
+import { Droplets, Sparkles, Eye, EyeOff, ArrowLeft, CheckCircle2, AlertCircle, ShieldCheck } from 'lucide-react';
 import { useApp } from '../context/AppContext';
 import config from '../config';
 
@@ -13,13 +13,18 @@ export default function LoginView() {
     isPasswordRecovery,
     authNotice,
     clearAuthNotice,
+    mfaRequired,
+    mfaPendingEmail,
+    verifyMfaLogin,
+    cancelMfaLogin,
   } = useApp();
 
-  const [mode, setMode] = useState('signin'); // 'signin' | 'signup' | 'forgot' | 'reset'
+  const [mode, setMode] = useState('signin'); // 'signin' | 'signup' | 'forgot' | 'reset' | 'mfa'
   const [fullName, setFullName] = useState('');
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [confirmPassword, setConfirmPassword] = useState('');
+  const [mfaCode, setMfaCode] = useState('');
   const [showPassword, setShowPassword] = useState(false);
   const [errorMsg, setErrorMsg] = useState('');
   const [successMsg, setSuccessMsg] = useState('');
@@ -32,6 +37,17 @@ export default function LoginView() {
       setSuccessMsg('');
     }
   }, [isPasswordRecovery]);
+
+  useEffect(() => {
+    if (mfaRequired) {
+      setMode('mfa');
+      setMfaCode('');
+      setErrorMsg('');
+      setSuccessMsg('');
+    } else if (mode === 'mfa') {
+      setMode('signin');
+    }
+  }, [mfaRequired]);
 
   const translateAuthError = (code) => {
     switch (code) {
@@ -57,6 +73,8 @@ export default function LoginView() {
         return t('login.rateLimited');
       case 'password_mismatch':
         return t('login.passwordMismatch');
+      case 'mfa_invalid_code':
+        return t('mfa.invalidCode');
       default:
         return code || t('login.authFailed');
     }
@@ -98,6 +116,18 @@ export default function LoginView() {
 
     setIsSubmitting(true);
     try {
+      if (mode === 'mfa') {
+        if (mfaCode.trim().length !== 6) {
+          setErrorMsg(t('mfa.invalidCode'));
+          return;
+        }
+        const result = await verifyMfaLogin(mfaCode);
+        if (!result?.ok) {
+          setErrorMsg(translateAuthError(result?.error));
+        }
+        return;
+      }
+
       if (mode === 'signin') {
         if (!email.trim() || !password) {
           setErrorMsg(t('alert.fillAll'));
@@ -191,19 +221,25 @@ export default function LoginView() {
   };
 
   const titleText =
-    mode === 'signup'
-      ? t('login.signupTitle')
-      : mode === 'forgot'
-        ? t('login.forgotTitle')
-        : mode === 'reset'
-          ? t('login.resetTitle')
-          : t('login.welcome');
+    mode === 'mfa'
+      ? t('mfa.loginTitle')
+      : mode === 'signup'
+        ? t('login.signupTitle')
+        : mode === 'forgot'
+          ? t('login.forgotTitle')
+          : mode === 'reset'
+            ? t('login.resetTitle')
+            : t('login.welcome');
 
   return (
     <div id="login-view" className="view active" style={{ minHeight: '100vh', display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
       <div className="glass-card login-card">
         <div className="logo-box">
-          <Droplets className="logo-icon" size={30} strokeWidth={2.2} />
+          {mode === 'mfa' ? (
+            <ShieldCheck className="logo-icon" size={30} strokeWidth={2.2} />
+          ) : (
+            <Droplets className="logo-icon" size={30} strokeWidth={2.2} />
+          )}
         </div>
 
         <h1 className="gradient-text" style={{ fontSize: '1.75rem', fontWeight: 700, letterSpacing: '-0.02em', marginBottom: '8px' }}>
@@ -253,6 +289,33 @@ export default function LoginView() {
         )}
 
         <form onSubmit={handleSubmit}>
+          {mode === 'mfa' && (
+            <>
+              <div className="mfa-login-hint">
+                <p>{t('mfa.loginPrompt')}</p>
+                {mfaPendingEmail && <strong>{mfaPendingEmail}</strong>}
+              </div>
+              <div className="input-group">
+                <label className="auth-label" htmlFor="login-mfa-otp">
+                  {t('mfa.otpLabel')}
+                </label>
+                <input
+                  type="text"
+                  id="login-mfa-otp"
+                  inputMode="numeric"
+                  autoComplete="one-time-code"
+                  autoFocus
+                  maxLength={6}
+                  placeholder="000000"
+                  value={mfaCode}
+                  onChange={(e) => setMfaCode(e.target.value.replace(/\D/g, '').slice(0, 6))}
+                  required
+                  className="glass-input mfa-otp-input"
+                />
+              </div>
+            </>
+          )}
+
           {mode === 'signup' && (
             <div className="input-group">
               <label className="auth-label" htmlFor="signup-name">
@@ -367,19 +430,42 @@ export default function LoginView() {
             </div>
           )}
 
-          <button type="submit" className="btn btn-primary btn-block" style={{ marginTop: '6px' }} disabled={isSubmitting}>
+          <button
+            type="submit"
+            className="btn btn-primary btn-block"
+            style={{ marginTop: '6px' }}
+            disabled={isSubmitting || (mode === 'mfa' && mfaCode.length !== 6)}
+          >
             <span id="login-btn-text">
               {isSubmitting
                 ? t('login.processing')
-                : mode === 'signup'
-                  ? t('login.signupButton')
-                  : mode === 'forgot'
-                    ? t('login.forgotButton')
-                    : mode === 'reset'
-                      ? t('login.resetButton')
-                      : t('login.button')}
+                : mode === 'mfa'
+                  ? t('mfa.verifyLoginBtn')
+                  : mode === 'signup'
+                    ? t('login.signupButton')
+                    : mode === 'forgot'
+                      ? t('login.forgotButton')
+                      : mode === 'reset'
+                        ? t('login.resetButton')
+                        : t('login.button')}
             </span>
           </button>
+
+          {mode === 'mfa' && (
+            <button
+              type="button"
+              className="btn btn-ghost btn-block"
+              style={{ marginTop: '10px', height: '40px' }}
+              disabled={isSubmitting}
+              onClick={async () => {
+                setErrorMsg('');
+                setMfaCode('');
+                await cancelMfaLogin();
+              }}
+            >
+              <ArrowLeft size={15} /> {t('login.backToSignIn')}
+            </button>
+          )}
 
           {(mode === 'forgot' || mode === 'reset') && (
             <button

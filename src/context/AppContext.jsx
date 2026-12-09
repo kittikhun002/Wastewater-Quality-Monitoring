@@ -32,6 +32,10 @@ import {
   sendSupabasePasswordReset,
   updateSupabasePassword,
   getSupabaseMyProfile,
+  getSupabaseMfaStatus,
+  enrollSupabaseTotp,
+  verifySupabaseMfaChallenge,
+  unenrollSupabaseMfaFactor,
 } from '../services/supabaseClient';
 
 const AppContext = createContext(null);
@@ -123,6 +127,20 @@ export function AppProvider({ children }) {
   const [authLoading, setAuthLoading] = useState(() => !config.isMockEnabled);
   const [isPasswordRecovery, setIsPasswordRecovery] = useState(false);
   const [authNotice, setAuthNotice] = useState('');
+
+  // Multi-Factor Authentication (2FA / TOTP)
+  const [mfaRequired, setMfaRequired] = useState(false);
+  const [mfaEnabled, setMfaEnabled] = useState(false);
+  const [mfaFactorId, setMfaFactorId] = useState(null);
+  const [mfaPendingProfile, setMfaPendingProfile] = useState(null);
+  const [isMfaModalOpen, setIsMfaModalOpen] = useState(false);
+  const [mfaBannerDismissed, setMfaBannerDismissed] = useState(() => {
+    try {
+      return sessionStorage.getItem('hydroMfaBannerDismissed') === '1';
+    } catch {
+      return false;
+    }
+  });
 
   // Navigation
   const [currentView, setCurrentView] = useState('dashboard');
@@ -238,10 +256,11 @@ export function AppProvider({ children }) {
     }
   });
 
-  const isAuthenticated = !!user && !isPasswordRecovery;
+  const isAuthenticated = !!user && !isPasswordRecovery && !mfaRequired;
   const isSuperAdmin = user?.role === 'superadmin';
   const isAdmin = user?.role === 'admin' || user?.role === 'superadmin';
   const isViewer = user?.role === 'viewer';
+  const mfaPendingEmail = mfaPendingProfile?.email || '';
 
   // Document title & preferences sync
   useEffect(() => {
@@ -370,6 +389,11 @@ export function AppProvider({ children }) {
       }
       if (event === 'SIGNED_OUT') {
         setIsPasswordRecovery(false);
+        setMfaRequired(false);
+        setMfaEnabled(false);
+        setMfaFactorId(null);
+        setMfaPendingProfile(null);
+        setIsMfaModalOpen(false);
         setAuthSession(null);
         setUser(null);
         setSensorHistory([]);
@@ -440,6 +464,23 @@ export function AppProvider({ children }) {
         return;
       }
 
+      const mfaStatus = await getSupabaseMfaStatus();
+      if (cancelled || isSigningUpRef.current) return;
+
+      if (mfaStatus.mfaRequired) {
+        setMfaEnabled(true);
+        setMfaFactorId(mfaStatus.factorId);
+        setMfaPendingProfile(profile);
+        setMfaRequired(true);
+        setUser(null);
+        setAuthLoading(false);
+        return;
+      }
+
+      setMfaEnabled(mfaStatus.mfaEnabled);
+      setMfaFactorId(mfaStatus.factorId);
+      setMfaPendingProfile(null);
+      setMfaRequired(false);
       setAuthNotice('');
       setUser(profile);
       setAuthLoading(false);
@@ -484,7 +525,22 @@ export function AppProvider({ children }) {
         };
       }
 
+      const mfaStatus = await getSupabaseMfaStatus();
       skipNextSessionVerifyRef.current = true;
+
+      if (mfaStatus.mfaRequired) {
+        setMfaEnabled(true);
+        setMfaFactorId(mfaStatus.factorId);
+        setMfaPendingProfile(profile);
+        setMfaRequired(true);
+        setUser(null);
+        return { ok: true, mfaRequired: true };
+      }
+
+      setMfaEnabled(mfaStatus.mfaEnabled);
+      setMfaFactorId(mfaStatus.factorId);
+      setMfaPendingProfile(null);
+      setMfaRequired(false);
       setUser(profile);
       setCurrentView('dashboard');
       addLog(`User <strong>${escapeHtml(profile.email)}</strong> logged in.`, 'LOGIN', true, profile.email);
@@ -632,6 +688,122 @@ export function AppProvider({ children }) {
       setIsPasswordRecovery(false);
     }
     return { ok: true };
+  }, []);
+
+  // MFA (2FA / TOTP) actions
+  const verifyMfaLogin = useCallback(async (code) => {
+    const cleanCode = String(code || '').replace(/\s+/g, '');
+    if (!/^\d{6}$/.test(cleanCode)) {
+      return { ok: false, error: 'mfa_invalid_code' };
+    }
+    if (!mfaFactorId) {
+      return { ok: false, error: 'mfa_no_factor' };
+    }
+
+    const { error } = await verifySupabaseMfaChallenge(mfaFactorId, cleanCode);
+    if (error) {
+      return { ok: false, error: 'mfa_invalid_code' };
+    }
+
+    skipNextSessionVerifyRef.current = true;
+    let finalProfile = mfaPendingProfile;
+    if (!finalProfile && authSession?.user) {
+      const res = await getSupabaseMyProfile(authSession.user, hospitalMapRef.current);
+      finalProfile = res.profile;
+    }
+    if (!finalProfile) {
+      return { ok: false, error: 'profile_not_found' };
+    }
+
+    setMfaRequired(false);
+    setMfaEnabled(true);
+    setMfaPendingProfile(null);
+    setUser(finalProfile);
+    setCurrentView('dashboard');
+    addLog(
+      `User <strong>${escapeHtml(finalProfile.email)}</strong> logged in (2FA).`,
+      'LOGIN',
+      true,
+      finalProfile.email
+    );
+    return { ok: true };
+  }, [mfaFactorId, mfaPendingProfile, authSession, addLog]);
+
+  const cancelMfaLogin = useCallback(async () => {
+    if (!config.isMockEnabled) {
+      await signOutFromSupabase();
+    }
+    setMfaRequired(false);
+    setMfaPendingProfile(null);
+    setMfaFactorId(null);
+    setMfaEnabled(false);
+    setUser(null);
+  }, []);
+
+  const startMfaEnrollment = useCallback(async () => {
+    if (config.isMockEnabled) {
+      return { ok: false, error: 'mock_mode' };
+    }
+    const label = userRef.current?.email ? `HydroMonitor (${userRef.current.email})` : 'HydroMonitor';
+    const { data, error } = await enrollSupabaseTotp(label);
+    if (error || !data) {
+      return { ok: false, error: error?.message || 'mfa_enroll_failed' };
+    }
+    return { ok: true, data };
+  }, []);
+
+  const confirmMfaEnrollment = useCallback(async (factorId, code) => {
+    const cleanCode = String(code || '').replace(/\s+/g, '');
+    if (!/^\d{6}$/.test(cleanCode)) {
+      return { ok: false, error: 'mfa_invalid_code' };
+    }
+    const { error } = await verifySupabaseMfaChallenge(factorId, cleanCode);
+    if (error) {
+      return { ok: false, error: 'mfa_invalid_code' };
+    }
+
+    skipNextSessionVerifyRef.current = true;
+    setMfaEnabled(true);
+    setMfaFactorId(factorId);
+    setMfaRequired(false);
+    const actor = userRef.current?.email || 'unknown';
+    addLog(`User <strong>${escapeHtml(actor)}</strong> enabled 2FA (TOTP).`, 'MFA ENABLED', true, actor);
+    return { ok: true };
+  }, [addLog]);
+
+  const disableMfa = useCallback(async (code) => {
+    const cleanCode = String(code || '').replace(/\s+/g, '');
+    if (!/^\d{6}$/.test(cleanCode)) {
+      return { ok: false, error: 'mfa_invalid_code' };
+    }
+    if (!mfaFactorId) {
+      return { ok: false, error: 'mfa_no_factor' };
+    }
+
+    // Verify current OTP first to confirm ownership & guarantee aal2 session
+    const verifyRes = await verifySupabaseMfaChallenge(mfaFactorId, cleanCode);
+    if (verifyRes.error) {
+      return { ok: false, error: 'mfa_invalid_code' };
+    }
+
+    const { error } = await unenrollSupabaseMfaFactor(mfaFactorId);
+    if (error) {
+      return { ok: false, error: 'mfa_disable_failed' };
+    }
+
+    skipNextSessionVerifyRef.current = true;
+    setMfaEnabled(false);
+    setMfaFactorId(null);
+    const actor = userRef.current?.email || 'unknown';
+    addLog(`User <strong>${escapeHtml(actor)}</strong> disabled 2FA.`, 'MFA DISABLED', true, actor);
+    return { ok: true };
+  }, [mfaFactorId, addLog]);
+
+  const dismissMfaBanner = useCallback(() => {
+    try {
+      sessionStorage.setItem('hydroMfaBannerDismissed', '1');
+    } catch { }
+    setMfaBannerDismissed(true);
   }, []);
 
   const logout = useCallback(async () => {
@@ -1421,6 +1593,18 @@ export function AppProvider({ children }) {
       isPasswordRecovery,
       authNotice,
       clearAuthNotice: () => setAuthNotice(''),
+      mfaRequired,
+      mfaEnabled,
+      mfaPendingEmail,
+      isMfaModalOpen,
+      setIsMfaModalOpen,
+      mfaBannerDismissed,
+      dismissMfaBanner,
+      verifyMfaLogin,
+      cancelMfaLogin,
+      startMfaEnrollment,
+      confirmMfaEnrollment,
+      disableMfa,
       isAuthenticated,
       isSuperAdmin,
       isAdmin,
@@ -1471,6 +1655,17 @@ export function AppProvider({ children }) {
       authLoading,
       isPasswordRecovery,
       authNotice,
+      mfaRequired,
+      mfaEnabled,
+      mfaPendingEmail,
+      isMfaModalOpen,
+      mfaBannerDismissed,
+      dismissMfaBanner,
+      verifyMfaLogin,
+      cancelMfaLogin,
+      startMfaEnrollment,
+      confirmMfaEnrollment,
+      disableMfa,
       isAuthenticated,
       isSuperAdmin,
       isAdmin,

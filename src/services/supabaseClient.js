@@ -855,3 +855,131 @@ export async function getSupabaseMyProfile(authUser, hospitalMap = {}) {
     return { profile: null, error: err };
   }
 }
+
+// ==========================================
+// 7. Supabase Multi-Factor Authentication (2FA / TOTP)
+// ==========================================
+
+export async function getSupabaseMfaStatus() {
+  if (!supabase) {
+    return {
+      currentLevel: null,
+      nextLevel: null,
+      mfaEnabled: false,
+      mfaRequired: false,
+      factorId: null,
+      error: null,
+    };
+  }
+  try {
+    const [aalRes, factorsRes] = await Promise.all([
+      supabase.auth.mfa.getAuthenticatorAssuranceLevel(),
+      supabase.auth.mfa.listFactors(),
+    ]);
+
+    const error = aalRes.error || factorsRes.error || null;
+    if (error) {
+      return {
+        currentLevel: null,
+        nextLevel: null,
+        mfaEnabled: false,
+        mfaRequired: false,
+        factorId: null,
+        error,
+      };
+    }
+
+    const currentLevel = aalRes.data?.currentLevel || null;
+    const nextLevel = aalRes.data?.nextLevel || null;
+    const verifiedTotp = (factorsRes.data?.totp || []).filter((f) => f.status === 'verified');
+    const factorId = verifiedTotp[0]?.id || null;
+    const mfaEnabled = Boolean(factorId);
+    const mfaRequired = Boolean(mfaEnabled && currentLevel === 'aal1' && nextLevel === 'aal2');
+
+    return {
+      currentLevel,
+      nextLevel,
+      mfaEnabled,
+      mfaRequired,
+      factorId,
+      error: null,
+    };
+  } catch (err) {
+    console.error('Error checking Supabase MFA status:', err);
+    return {
+      currentLevel: null,
+      nextLevel: null,
+      mfaEnabled: false,
+      mfaRequired: false,
+      factorId: null,
+      error: err,
+    };
+  }
+}
+
+export async function enrollSupabaseTotp(friendlyName = 'HydroMonitor Authenticator') {
+  if (!supabase) return { data: null, error: new Error('Supabase is not configured') };
+  try {
+    // Clean up any unfinished unverified TOTP factors so re-enrollment never collides
+    const listRes = await supabase.auth.mfa.listFactors();
+    const unverified = (listRes.data?.all || []).filter(
+      (f) => f.factor_type === 'totp' && f.status === 'unverified'
+    );
+    for (const stale of unverified) {
+      await supabase.auth.mfa.unenroll({ factorId: stale.id });
+    }
+
+    const { data, error } = await supabase.auth.mfa.enroll({
+      factorType: 'totp',
+      friendlyName,
+      issuer: 'HydroMonitor',
+    });
+
+    if (error || !data) {
+      return { data: null, error: error || new Error('Failed to enroll 2FA') };
+    }
+
+    return {
+      data: {
+        factorId: data.id,
+        qrCode: data.totp?.qr_code || '',
+        secret: data.totp?.secret || '',
+        uri: data.totp?.uri || '',
+      },
+      error: null,
+    };
+  } catch (err) {
+    console.error('Error enrolling TOTP:', err);
+    return { data: null, error: err };
+  }
+}
+
+export async function verifySupabaseMfaChallenge(factorId, code) {
+  if (!supabase || !factorId) {
+    return { data: null, error: new Error('Invalid MFA factor') };
+  }
+  try {
+    const cleanCode = String(code || '').replace(/\s+/g, '');
+    const { data, error } = await supabase.auth.mfa.challengeAndVerify({
+      factorId,
+      code: cleanCode,
+    });
+    return { data, error };
+  } catch (err) {
+    console.error('Error verifying MFA challenge:', err);
+    return { data: null, error: err };
+  }
+}
+
+export async function unenrollSupabaseMfaFactor(factorId) {
+  if (!supabase || !factorId) {
+    return { data: null, error: new Error('Invalid MFA factor') };
+  }
+  try {
+    const { data, error } = await supabase.auth.mfa.unenroll({ factorId });
+    return { data, error };
+  } catch (err) {
+    console.error('Error unenrolling MFA factor:', err);
+    return { data: null, error: err };
+  }
+}
