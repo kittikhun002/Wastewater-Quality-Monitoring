@@ -72,6 +72,16 @@ export default function TopNav() {
   const pendingCount = pendingUsers.length;
 
   const displayName = user?.name || user?.email || 'User';
+  const isLineUser =
+    user?.authProvider === 'line' ||
+    String(user?.email || '').toLowerCase().endsWith('@line.hydro.local');
+  const displaySubEmail = isLineUser ? t('social.lineAccountLabel') : user?.email;
+  const renderAvatar = () =>
+    user?.avatarUrl ? (
+      <img src={user.avatarUrl} alt={displayName} className="user-avatar user-avatar-img" />
+    ) : (
+      <span className="user-avatar">{displayName.charAt(0)}</span>
+    );
   const roleLabel =
     user?.role === 'superadmin'
       ? t('users.roleSuperAdmin')
@@ -152,16 +162,16 @@ export default function TopNav() {
               onClick={() => toggle('user')}
               title={displayName}
             >
-              <span className="user-avatar">{displayName.charAt(0)}</span>
+              {renderAvatar()}
               <ChevronDown size={14} className="chev" />
             </button>
             <div className="topnav-menu align-right">
               <div className="topnav-user">
-                <span className="user-avatar">{displayName.charAt(0)}</span>
+                {renderAvatar()}
                 <div className="user-meta">
                   <div className="user-name" title={displayName}>{displayName}</div>
-                  {user?.email && user.email !== displayName && (
-                    <div className="user-email-text" title={user.email}>{user.email}</div>
+                  {displaySubEmail && displaySubEmail !== displayName && (
+                    <div className="user-email-text" title={displaySubEmail}>{displaySubEmail}</div>
                   )}
                   <div className="user-role-text">{roleLabel}</div>
                 </div>
@@ -233,7 +243,7 @@ export default function TopNav() {
             </button>
           )}
           <div className="topnav-user">
-            <span className="user-avatar">{displayName.charAt(0)}</span>
+            {renderAvatar()}
             <div className="user-meta">
               <div className="user-name">{displayName}</div>
               <div className="user-role-text">{roleLabel}</div>

@@ -21,6 +21,27 @@ export default function UsersView() {
   const [activeTab, setActiveTab] = useState('list'); // 'list' | 'requests'
   const [isModalOpen, setIsModalOpen] = useState(false);
   const [editingUser, setEditingUser] = useState(null);
+  const [pendingRoles, setPendingRoles] = useState({});
+
+  const isLineEmail = (email) => String(email || '').toLowerCase().endsWith('@line.hydro.local');
+
+  const formatUserContact = (u) => {
+    if (u?.authProvider === 'line' || isLineEmail(u?.email)) {
+      return t('social.lineAccountLabel');
+    }
+    return u?.email || '-';
+  };
+
+  const renderProviderBadge = (u) => {
+    const provider = u?.authProvider || (isLineEmail(u?.email) ? 'line' : 'email');
+    if (provider === 'line') {
+      return <span className="provider-badge line">LINE</span>;
+    }
+    if (provider === 'google') {
+      return <span className="provider-badge google">Google</span>;
+    }
+    return null;
+  };
 
   const handleOpenAdd = () => {
     setEditingUser(null);
@@ -52,7 +73,8 @@ export default function UsersView() {
   };
 
   const handleAccept = async (id) => {
-    const result = await acceptPendingUser(id);
+    const chosenRole = pendingRoles[id] || 'user';
+    const result = await acceptPendingUser(id, chosenRole);
     if (!result?.ok) {
       if (result?.error === 'duplicate_email') {
         alert(t('alert.duplicateEmail'));
@@ -127,10 +149,18 @@ export default function UsersView() {
 
               return (
                 <div className="glass-card device-card" key={u.id}>
-                  <div className={`user-role role-${role}`}>{getRoleLabel(role)}</div>
-                  <h3>{u.name}</h3>
+                  <div className="user-card-badges">
+                    <div className={`user-role role-${role}`}>{getRoleLabel(role)}</div>
+                    {renderProviderBadge(u)}
+                  </div>
+                  <div className="user-card-heading">
+                    {u.avatarUrl && (
+                      <img src={u.avatarUrl} alt={u.name} className="user-card-avatar" />
+                    )}
+                    <h3>{u.name}</h3>
+                  </div>
                   <p style={{ color: 'var(--text-muted)', fontSize: 14, marginBottom: 10, overflowWrap: 'anywhere' }}>
-                    {u.email}
+                    {formatUserContact(u)}
                   </p>
                   <p style={{ color: 'var(--text-muted)', fontSize: 13, marginBottom: 10 }}>
                     {getHospitalLabel(u)}
@@ -194,19 +224,43 @@ export default function UsersView() {
             ) : (
               pendingUsers.map((p) => (
                 <div className="glass-card device-card" key={p.id}>
-                  <div className="user-role role-user">{t('users.pendingStatus')}</div>
-                  <h3>{p.name}</h3>
+                  <div className="user-card-badges">
+                    <div className="user-role role-user">{t('users.pendingStatus')}</div>
+                    {renderProviderBadge(p)}
+                  </div>
+                  <div className="user-card-heading">
+                    {p.avatarUrl && (
+                      <img src={p.avatarUrl} alt={p.name} className="user-card-avatar" />
+                    )}
+                    <h3>{p.name}</h3>
+                  </div>
                   <p style={{ color: 'var(--text-muted)', fontSize: 14, marginBottom: 10, overflowWrap: 'anywhere' }}>
-                    {p.email}
+                    {formatUserContact(p)}
                   </p>
                   <p style={{ color: 'var(--text-muted)', fontSize: 13, marginBottom: 8 }}>
                     {getHospitalLabel(p)}
                   </p>
-                  <p style={{ color: 'var(--text-muted)', fontSize: 12 }}>
+                  <p style={{ color: 'var(--text-muted)', fontSize: 12, marginBottom: 12 }}>
                     {t('users.requestDate')}: {formatRequestDate(p.requestedAt)}
                   </p>
 
-                  <div style={{ marginTop: 20, display: 'flex', gap: 8 }}>
+                  <div className="pending-role-row">
+                    <label htmlFor={`pending-role-${p.id}`}>{t('users.assignRoleLabel')}</label>
+                    <select
+                      id={`pending-role-${p.id}`}
+                      className="glass-input pending-role-select"
+                      value={pendingRoles[p.id] || 'user'}
+                      onChange={(e) =>
+                        setPendingRoles((prev) => ({ ...prev, [p.id]: e.target.value }))
+                      }
+                    >
+                      <option value="user">{t('users.roleUser')}</option>
+                      <option value="viewer">{t('users.roleViewer')}</option>
+                      <option value="admin">{t('users.roleAdmin')}</option>
+                    </select>
+                  </div>
+
+                  <div style={{ marginTop: 14, display: 'flex', gap: 8 }}>
                     <button
                       className="btn btn-primary"
                       style={{ flex: 1 }}

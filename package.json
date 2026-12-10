@@ -9,6 +9,7 @@
     "preview": "vite preview"
   },
   "dependencies": {
+    "@line/liff": "^2.32.1",
     "@supabase/supabase-js": "^2.118.0",
     "chart.js": "^4.4.8",
     "cors": "^2.8.6",

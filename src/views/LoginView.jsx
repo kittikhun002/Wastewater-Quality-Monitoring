@@ -1,12 +1,51 @@
 import React, { useState, useEffect } from 'react';
-import { Droplets, Sparkles, Eye, EyeOff, ArrowLeft, CheckCircle2, AlertCircle, ShieldCheck } from 'lucide-react';
+import {
+  Droplets,
+  Sparkles,
+  Eye,
+  EyeOff,
+  ArrowLeft,
+  CheckCircle2,
+  AlertCircle,
+  ShieldCheck,
+  RefreshCw,
+  Clock,
+} from 'lucide-react';
 import { useApp } from '../context/AppContext';
 import config from '../config';
+
+function GoogleIcon() {
+  return (
+    <svg width="18" height="18" viewBox="0 0 24 24" aria-hidden="true">
+      <path fill="#4285F4" d="M23.49 12.27c0-.79-.07-1.54-.2-2.27H12v4.3h6.45a5.52 5.52 0 0 1-2.39 3.62v3h3.87c2.26-2.08 3.56-5.15 3.56-8.65z" />
+      <path fill="#34A853" d="M12 24c3.24 0 5.95-1.07 7.93-2.91l-3.87-3c-1.07.72-2.45 1.15-4.06 1.15-3.12 0-5.77-2.11-6.72-4.95H1.28v3.09A12 12 0 0 0 12 24z" />
+      <path fill="#FBBC05" d="M5.28 14.29a7.21 7.21 0 0 1 0-4.58V6.62H1.28a12 12 0 0 0 0 10.76l4-3.09z" />
+      <path fill="#EA4335" d="M12 4.76c1.76 0 3.34.61 4.58 1.8l3.44-3.44C17.95 1.19 15.24 0 12 0A12 12 0 0 0 1.28 6.62l4 3.09C6.23 6.87 8.88 4.76 12 4.76z" />
+    </svg>
+  );
+}
+
+function LineIcon() {
+  return (
+    <svg width="19" height="19" viewBox="0 0 24 24" aria-hidden="true">
+      <path
+        fill="currentColor"
+        d="M19.365 9.863c.349 0 .63.285.63.631 0 .345-.281.63-.63.63H17.61v1.125h1.755c.349 0 .63.283.63.63 0 .344-.281.629-.63.629h-2.386c-.345 0-.627-.285-.627-.629V8.108c0-.345.282-.63.63-.63h2.386c.346 0 .627.285.627.63 0 .349-.281.63-.63.63H17.61v1.125h1.755zm-3.855 3.016c0 .27-.174.51-.432.596-.064.021-.133.031-.199.031-.211 0-.391-.09-.51-.25l-2.443-3.317v2.94c0 .344-.279.629-.631.629-.346 0-.626-.285-.626-.629V8.108c0-.27.173-.51.43-.595.06-.023.136-.033.194-.033.195 0 .375.104.495.254l2.462 3.33V8.108c0-.345.282-.63.63-.63.345 0 .63.285.63.63v4.771zm-5.741 0c0 .344-.282.629-.631.629-.345 0-.627-.285-.627-.629V8.108c0-.345.282-.63.63-.63.346 0 .628.285.628.63v4.771zm-2.466.629H4.917c-.345 0-.63-.285-.63-.629V8.108c0-.345.285-.63.63-.63.348 0 .63.285.63.63v4.141h1.756c.348 0 .629.283.629.63 0 .344-.282.629-.629.629M24 10.314C24 4.943 18.615.572 12 .572S0 4.943 0 10.314c0 4.811 4.27 8.842 10.035 9.608.391.082.923.258 1.058.59.12.301.079.766.038 1.08l-.164 1.02c-.045.301-.24 1.186 1.049.645 1.291-.539 6.916-4.078 9.436-6.975C23.176 14.393 24 12.458 24 10.314"
+      />
+    </svg>
+  );
+}
 
 export default function LoginView() {
   const {
     t,
     login,
+    loginWithGoogle,
+    loginWithLine,
+    recheckLineApproval,
+    clearLinePendingState,
+    lineAuthLoading,
+    linePendingState,
     signUp,
     requestPasswordReset,
     completePasswordReset,
@@ -75,6 +114,25 @@ export default function LoginView() {
         return t('login.passwordMismatch');
       case 'mfa_invalid_code':
         return t('mfa.invalidCode');
+      case 'google_not_enabled':
+        return t('social.googleNotEnabled');
+      case 'oauth_cancelled':
+        return t('social.oauthCancelled');
+      case 'line_not_configured':
+        return t('social.lineNotConfigured');
+      case 'line_server_not_configured':
+        return t('social.lineServerNotConfigured');
+      case 'line_db_not_migrated':
+        return t('social.lineDbNotMigrated');
+      case 'line_openid_missing':
+        return t('social.lineOpenIdMissing');
+      case 'line_api_unavailable':
+        return t('social.lineApiUnavailable');
+      case 'invalid_line_token':
+        return t('social.invalidLineToken');
+      case 'line_auth_failed':
+      case 'line_session_failed':
+        return t('social.lineAuthFailed');
       default:
         return code || t('login.authFailed');
     }
@@ -220,16 +278,52 @@ export default function LoginView() {
     }
   };
 
+  const handleGoogleLogin = async () => {
+    if (isSubmitting || lineAuthLoading) return;
+    setErrorMsg('');
+    setSuccessMsg('');
+    setIsSubmitting(true);
+    try {
+      const result = await loginWithGoogle();
+      if (!result?.ok) {
+        setErrorMsg(translateAuthError(result?.error));
+      }
+    } finally {
+      setIsSubmitting(false);
+    }
+  };
+
+  const handleLineLogin = async () => {
+    if (isSubmitting || lineAuthLoading) return;
+    setErrorMsg('');
+    setSuccessMsg('');
+    const result = await loginWithLine();
+    if (!result?.ok && result?.error !== 'pending_approval' && result?.error !== 'account_rejected') {
+      setErrorMsg(translateAuthError(result?.error));
+    }
+  };
+
+  const handleRecheckLine = async () => {
+    if (lineAuthLoading) return;
+    setErrorMsg('');
+    const result = await recheckLineApproval();
+    if (!result?.ok && result?.error !== 'pending_approval' && result?.error !== 'account_rejected') {
+      setErrorMsg(translateAuthError(result?.error));
+    }
+  };
+
   const titleText =
-    mode === 'mfa'
-      ? t('mfa.loginTitle')
-      : mode === 'signup'
-        ? t('login.signupTitle')
-        : mode === 'forgot'
-          ? t('login.forgotTitle')
-          : mode === 'reset'
-            ? t('login.resetTitle')
-            : t('login.welcome');
+    linePendingState
+      ? t('social.linePendingTitle')
+      : mode === 'mfa'
+        ? t('mfa.loginTitle')
+        : mode === 'signup'
+          ? t('login.signupTitle')
+          : mode === 'forgot'
+            ? t('login.forgotTitle')
+            : mode === 'reset'
+              ? t('login.resetTitle')
+              : t('login.welcome');
 
   return (
     <div id="login-view" className="view active" style={{ minHeight: '100vh', display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
@@ -252,8 +346,82 @@ export default function LoginView() {
           dangerouslySetInnerHTML={{ __html: t('login.subtitle') }}
         />
 
-        {/* Tab switcher for Sign In / Sign Up */}
-        {(mode === 'signin' || mode === 'signup') && (
+        {/* LINE LIFF Auto-Login Loading State */}
+        {lineAuthLoading && !linePendingState ? (
+          <div className="line-loading-state">
+            <RefreshCw size={22} className="spin-icon" style={{ color: '#06C755' }} />
+            <p>{t('social.lineVerifying')}</p>
+          </div>
+        ) : linePendingState ? (
+          <div className="line-pending-card">
+            <div className="line-pending-profile">
+              {linePendingState.lineProfile?.pictureUrl ? (
+                <img
+                  src={linePendingState.lineProfile.pictureUrl}
+                  alt={linePendingState.lineProfile?.name || 'LINE'}
+                  className="line-pending-avatar"
+                />
+              ) : (
+                <div className="line-pending-avatar fallback">
+                  <LineIcon />
+                </div>
+              )}
+              <div>
+                <strong>{linePendingState.lineProfile?.name || 'LINE User'}</strong>
+                <span className="provider-badge line">LINE</span>
+              </div>
+            </div>
+
+            <div className={`auth-alert ${linePendingState.status === 'account_rejected' ? 'error' : 'info'}`}>
+              {linePendingState.status === 'account_rejected' ? (
+                <AlertCircle size={16} style={{ flexShrink: 0, marginTop: 2 }} />
+              ) : (
+                <Clock size={16} style={{ flexShrink: 0, marginTop: 2 }} />
+              )}
+              <span>
+                {linePendingState.status === 'account_rejected'
+                  ? t('login.accountRejected')
+                  : linePendingState.isNewRequest
+                    ? t('social.linePendingCreated')
+                    : t('social.linePendingWaiting')}
+              </span>
+            </div>
+
+            {errorMsg && (
+              <div className="auth-alert error" role="alert">
+                <AlertCircle size={15} style={{ flexShrink: 0, marginTop: 2 }} />
+                <span>{errorMsg}</span>
+              </div>
+            )}
+
+            {linePendingState.status !== 'account_rejected' && (
+              <button
+                type="button"
+                className="btn btn-primary btn-block"
+                onClick={handleRecheckLine}
+                disabled={lineAuthLoading}
+              >
+                <RefreshCw size={15} className={lineAuthLoading ? 'spin-icon' : ''} />
+                <span>{lineAuthLoading ? t('login.processing') : t('social.lineRecheckBtn')}</span>
+              </button>
+            )}
+
+            <button
+              type="button"
+              className="btn btn-ghost btn-block"
+              style={{ marginTop: 10, height: 40 }}
+              onClick={() => {
+                setErrorMsg('');
+                clearLinePendingState();
+              }}
+            >
+              <ArrowLeft size={15} /> {t('login.backToSignIn')}
+            </button>
+          </div>
+        ) : (
+          <>
+            {/* Tab switcher for Sign In / Sign Up */}
+            {(mode === 'signin' || mode === 'signup') && (
           <div className="auth-tabs" role="tablist">
             <button
               type="button"
@@ -478,6 +646,37 @@ export default function LoginView() {
             </button>
           )}
         </form>
+
+        {/* Social Sign In: Google (Gmail) & LINE (LIFF) */}
+        {mode === 'signin' && !config.isMockEnabled && (
+          <div className="social-auth-section">
+            <div className="social-divider">
+              <span>{t('social.orContinueWith')}</span>
+            </div>
+            <div className="social-login-group">
+              <button
+                type="button"
+                className="btn btn-social-google btn-block"
+                onClick={handleGoogleLogin}
+                disabled={isSubmitting || lineAuthLoading}
+              >
+                <GoogleIcon />
+                <span>{t('social.signInGoogle')}</span>
+              </button>
+              <button
+                type="button"
+                className="btn btn-social-line btn-block"
+                onClick={handleLineLogin}
+                disabled={isSubmitting || lineAuthLoading}
+              >
+                <LineIcon />
+                <span>{t('social.signInLine')}</span>
+              </button>
+            </div>
+          </div>
+        )}
+          </>
+        )}
 
         <p className="terms" style={{ marginTop: '18px', fontSize: '12px', color: 'var(--text-muted)' }}>
           {t('login.adminHint')}

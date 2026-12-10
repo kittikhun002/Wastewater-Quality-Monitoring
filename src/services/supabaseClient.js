@@ -123,6 +123,10 @@ function formatUserProfileRow(u, hospitalMap = {}) {
     email: u.email,
     role: u.role || 'user',
     status: u.status || 'pending',
+    authProvider: u.auth_provider || (u.line_user_id ? 'line' : 'email'),
+    lineUserId: u.line_user_id || null,
+    lineDisplayName: u.line_display_name || null,
+    avatarUrl: u.avatar_url || u.line_picture_url || null,
     hospitalId: u.hospital_id ?? 1,
     hospital: u.hospital_id === 1 || !u.hospital_id ? 'pranangklao' : (hospitalMap[u.hospital_id] || 'pranangklao'),
     requestedAt: u.requested_at || u.created_at,
@@ -752,6 +756,40 @@ export async function signInWithSupabase(email, password) {
     const { data, error } = await supabase.auth.signInWithPassword({
       email: email.trim().toLowerCase(),
       password,
+    });
+    return { data, error };
+  } catch (err) {
+    return { data: null, error: err };
+  }
+}
+
+export async function signInWithGoogleSupabase() {
+  if (!supabase) return { data: null, error: new Error('Supabase is not configured') };
+  try {
+    const redirectUrl = typeof window !== 'undefined' ? window.location.origin : undefined;
+    const { data, error } = await supabase.auth.signInWithOAuth({
+      provider: 'google',
+      options: {
+        redirectTo: redirectUrl,
+        queryParams: {
+          prompt: 'select_account',
+        },
+      },
+    });
+    return { data, error };
+  } catch (err) {
+    return { data: null, error: err };
+  }
+}
+
+export async function verifySupabaseOtpToken(tokenHash) {
+  if (!supabase || !tokenHash) {
+    return { data: null, error: new Error('Invalid OTP token') };
+  }
+  try {
+    const { data, error } = await supabase.auth.verifyOtp({
+      token_hash: tokenHash,
+      type: 'magiclink',
     });
     return { data, error };
   } catch (err) {

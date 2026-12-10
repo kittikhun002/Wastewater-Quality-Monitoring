@@ -27,6 +27,8 @@ import {
   getSupabaseSession,
   onSupabaseAuthStateChange,
   signInWithSupabase,
+  signInWithGoogleSupabase,
+  verifySupabaseOtpToken,
   signUpWithSupabase,
   signOutFromSupabase,
   sendSupabasePasswordReset,
@@ -37,6 +39,15 @@ import {
   verifySupabaseMfaChallenge,
   unenrollSupabaseMfaFactor,
 } from '../services/supabaseClient';
+import {
+  parseRequestedViewFromUrl,
+  clearDeepLinkParamsFromUrl,
+  initLineLiff,
+  triggerLineLogin,
+  getLineIdToken,
+  logoutLineLiff,
+  exchangeLineTokenWithServer,
+} from '../services/lineAuth';
 
 const AppContext = createContext(null);
 
@@ -64,6 +75,9 @@ function mapSupabaseAuthError(error) {
   }
   if (msg.includes('invalid email') || msg.includes('unable to validate email')) {
     return 'invalid_email';
+  }
+  if (msg.includes('provider is not enabled') || msg.includes('unsupported provider')) {
+    return 'google_not_enabled';
   }
   return error?.message || 'auth_failed';
 }
@@ -141,6 +155,16 @@ export function AppProvider({ children }) {
       return false;
     }
   });
+
+  // LINE LIFF & Social Auth state
+  const [lineAuthLoading, setLineAuthLoading] = useState(false);
+  const [linePendingState, setLinePendingState] = useState(null); // { status, isNewRequest, lineProfile } | null
+  const requestedViewRef = useRef(
+    typeof window !== 'undefined'
+      ? parseRequestedViewFromUrl(window.location.search, window.location.hash)
+      : null
+  );
+  const lineAutoInitAttemptedRef = useRef(false);
 
   // Navigation
   const [currentView, setCurrentView] = useState('dashboard');
@@ -369,6 +393,19 @@ export function AppProvider({ children }) {
     let cancelled = false;
 
     const initAuth = async () => {
+      // Detect OAuth redirect error (e.g., user cancelled Google login consent screen)
+      if (typeof window !== 'undefined') {
+        const searchParams = new URLSearchParams(window.location.search);
+        const hashParams = new URLSearchParams(
+          window.location.hash.startsWith('#') ? window.location.hash.slice(1) : window.location.hash
+        );
+        const oauthErr = searchParams.get('error') || hashParams.get('error');
+        if (oauthErr) {
+          setAuthNotice(oauthErr === 'access_denied' ? 'oauth_cancelled' : 'auth_failed');
+          window.history.replaceState(null, '', window.location.pathname);
+        }
+      }
+
       const { session } = await getSupabaseSession();
       if (cancelled) return;
       setAuthSession(session);
@@ -481,8 +518,19 @@ export function AppProvider({ children }) {
       setMfaFactorId(mfaStatus.factorId);
       setMfaPendingProfile(null);
       setMfaRequired(false);
+      setLinePendingState(null);
       setAuthNotice('');
       setUser(profile);
+
+      // Apply LINE Rich Menu / URL deep link (e.g. ?view=manual) safely based on user role
+      if (requestedViewRef.current) {
+        const requested = requestedViewRef.current;
+        requestedViewRef.current = null;
+        clearDeepLinkParamsFromUrl();
+        const safeTarget = requested === 'manual' && profile.role === 'viewer' ? 'dashboard' : requested;
+        setCurrentView(safeTarget);
+      }
+
       setAuthLoading(false);
     };
 
@@ -719,7 +767,14 @@ export function AppProvider({ children }) {
     setMfaEnabled(true);
     setMfaPendingProfile(null);
     setUser(finalProfile);
-    setCurrentView('dashboard');
+    if (requestedViewRef.current) {
+      const requested = requestedViewRef.current;
+      requestedViewRef.current = null;
+      clearDeepLinkParamsFromUrl();
+      setCurrentView(requested === 'manual' && finalProfile.role === 'viewer' ? 'dashboard' : requested);
+    } else {
+      setCurrentView('dashboard');
+    }
     addLog(
       `User <strong>${escapeHtml(finalProfile.email)}</strong> logged in (2FA).`,
       'LOGIN',
@@ -806,6 +861,128 @@ export function AppProvider({ children }) {
     setMfaBannerDismissed(true);
   }, []);
 
+  // Google OAuth Sign In (via Supabase Auth built-in Google Provider)
+  const loginWithGoogle = useCallback(async () => {
+    if (config.isMockEnabled) {
+      return { ok: false, error: 'mock_mode' };
+    }
+    setAuthNotice('');
+    setLinePendingState(null);
+    const { error } = await signInWithGoogleSupabase();
+    if (error) {
+      return { ok: false, error: mapSupabaseAuthError(error) };
+    }
+    return { ok: true, redirecting: true };
+  }, []);
+
+  // LINE LIFF token exchange -> Vercel /api/line-auth -> Supabase Auth Session
+  const completeLineTokenExchange = useCallback(async (idToken) => {
+    const res = await exchangeLineTokenWithServer(idToken);
+    if (res?.status === 'pending_approval' || res?.status === 'account_rejected') {
+      setLinePendingState({
+        status: res.status,
+        isNewRequest: Boolean(res.isNewRequest),
+        lineProfile: res.lineProfile || null,
+      });
+      return { ok: false, error: res.status };
+    }
+
+    if (!res?.ok || !res?.tokenHash) {
+      return { ok: false, error: res?.error || 'line_auth_failed' };
+    }
+
+    const { error: otpErr } = await verifySupabaseOtpToken(res.tokenHash);
+    if (otpErr) {
+      return { ok: false, error: 'line_session_failed' };
+    }
+
+    setLinePendingState(null);
+    return { ok: true };
+  }, []);
+
+  // Auto-authenticate when opened inside LINE App (Rich Menu) or returning from LINE Login redirect
+  useEffect(() => {
+    if (config.isMockEnabled || !config.hasLineLiff) return;
+    if (authLoading || authSession?.user || isPasswordRecovery) return;
+    if (lineAutoInitAttemptedRef.current) return;
+
+    lineAutoInitAttemptedRef.current = true;
+    let cancelled = false;
+
+    const autoInitLine = async () => {
+      setLineAuthLoading(true);
+      try {
+        const status = await initLineLiff(config.lineLiffId);
+        if (cancelled || !status.ready) return;
+
+        if (status.isLoggedIn) {
+          const idToken = getLineIdToken();
+          if (!idToken) {
+            if (!cancelled) setAuthNotice('line_openid_missing');
+            return;
+          }
+          const result = await completeLineTokenExchange(idToken);
+          if (!cancelled && !result.ok && result.error !== 'pending_approval' && result.error !== 'account_rejected') {
+            setAuthNotice(result.error);
+          }
+        }
+      } finally {
+        if (!cancelled) setLineAuthLoading(false);
+      }
+    };
+
+    autoInitLine();
+    return () => {
+      cancelled = true;
+    };
+  }, [authLoading, authSession, isPasswordRecovery, completeLineTokenExchange]);
+
+  const loginWithLine = useCallback(async () => {
+    if (config.isMockEnabled) {
+      return { ok: false, error: 'mock_mode' };
+    }
+    if (!config.hasLineLiff) {
+      return { ok: false, error: 'line_not_configured' };
+    }
+    setAuthNotice('');
+    setLineAuthLoading(true);
+    try {
+      const loginRes = await triggerLineLogin(config.lineLiffId);
+      if (!loginRes.ok) {
+        return { ok: false, error: loginRes.error || 'line_init_failed' };
+      }
+      if (loginRes.redirecting) {
+        return { ok: true, redirecting: true };
+      }
+      const idToken = getLineIdToken();
+      if (!idToken) {
+        return { ok: false, error: 'line_openid_missing' };
+      }
+      return await completeLineTokenExchange(idToken);
+    } finally {
+      setLineAuthLoading(false);
+    }
+  }, [completeLineTokenExchange]);
+
+  const recheckLineApproval = useCallback(async () => {
+    if (!config.hasLineLiff) return { ok: false, error: 'line_not_configured' };
+    setLineAuthLoading(true);
+    try {
+      const idToken = getLineIdToken();
+      if (!idToken) {
+        return await loginWithLine();
+      }
+      return await completeLineTokenExchange(idToken);
+    } finally {
+      setLineAuthLoading(false);
+    }
+  }, [completeLineTokenExchange, loginWithLine]);
+
+  const clearLinePendingState = useCallback(() => {
+    setLinePendingState(null);
+    logoutLineLiff();
+  }, []);
+
   const logout = useCallback(async () => {
     const currentEmail = userRef.current?.email || 'unknown';
     // Log BEFORE signOut so the JWT is still valid for RLS insert into system_logs
@@ -815,6 +992,8 @@ export function AppProvider({ children }) {
     } else {
       addLog(`User <strong>${escapeHtml(currentEmail)}</strong> logged out.`, 'LOGOUT', false, currentEmail);
     }
+    logoutLineLiff();
+    setLinePendingState(null);
     setUser(null);
     setCurrentView('dashboard');
   }, [addLog]);
@@ -1135,10 +1314,11 @@ export function AppProvider({ children }) {
     return { ok: true };
   }, [users, user, isSuperAdmin, addLog, t]);
 
-  const acceptPendingUser = useCallback(async (id) => {
+  const acceptPendingUser = useCallback(async (id, assignedRole = 'user') => {
     const pending = pendingUsers.find((u) => u.id === id);
     if (!pending) return { ok: false, error: 'not_found' };
 
+    const safeRole = ['admin', 'user', 'viewer'].includes(assignedRole) ? assignedRole : 'user';
     const cleanEmail = pending.email.trim().toLowerCase();
     if (users.some((u) => u.email?.toLowerCase() === cleanEmail)) {
       return { ok: false, error: 'duplicate_email' };
@@ -1147,14 +1327,17 @@ export function AppProvider({ children }) {
     if (!config.isMockEnabled) {
       const { data: approved, error } = await updateSupabaseUserProfile(
         id,
-        { status: 'approved', role: 'user' },
+        { status: 'approved', role: safeRole },
         hospitalMapRef.current
       );
       if (error?.code === '42501') return { ok: false, error: 'permission_denied' };
       if (!approved) return { ok: false, error: 'save_failed' };
       setUsers((prev) => [...prev, approved]);
       setPendingUsers((prev) => prev.filter((u) => u.id !== id));
-      addLog(`${t('log.adminAcceptedUser')} <strong>${escapeHtml(approved.name)}</strong>.`, 'CREATE USER');
+      addLog(
+        `${t('log.adminAcceptedUser')} <strong>${escapeHtml(approved.name)}</strong> (${escapeHtml(approved.role)}).`,
+        'CREATE USER'
+      );
       return { ok: true, data: approved };
     }
 
@@ -1165,13 +1348,16 @@ export function AppProvider({ children }) {
         id: newId,
         name: pending.name.trim(),
         email: cleanEmail,
-        role: 'user',
+        role: safeRole,
         hospital: pending.hospital || 'pranangklao',
       };
       return [...prev, accepted];
     });
     setPendingUsers((prev) => prev.filter((u) => u.id !== id));
-    addLog(`${t('log.adminAcceptedUser')} <strong>${escapeHtml(pending.name)}</strong>.`, 'CREATE USER');
+    addLog(
+      `${t('log.adminAcceptedUser')} <strong>${escapeHtml(pending.name)}</strong> (${escapeHtml(safeRole)}).`,
+      'CREATE USER'
+    );
     return { ok: true, data: accepted };
   }, [pendingUsers, users, addLog, t]);
 
@@ -1610,6 +1796,12 @@ export function AppProvider({ children }) {
       isAdmin,
       isViewer,
       login,
+      loginWithGoogle,
+      loginWithLine,
+      recheckLineApproval,
+      clearLinePendingState,
+      lineAuthLoading,
+      linePendingState,
       signUp,
       requestPasswordReset,
       completePasswordReset,
@@ -1671,6 +1863,12 @@ export function AppProvider({ children }) {
       isAdmin,
       isViewer,
       login,
+      loginWithGoogle,
+      loginWithLine,
+      recheckLineApproval,
+      clearLinePendingState,
+      lineAuthLoading,
+      linePendingState,
       signUp,
       requestPasswordReset,
       completePasswordReset,

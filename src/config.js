@@ -15,6 +15,9 @@ const hasValidSupabase =
   !supabaseUrl.includes('your-project') &&
   !supabaseAnonKey.includes('your-anon-key');
 
+const lineLiffId = String(import.meta.env.VITE_LINE_LIFF_ID || '').trim();
+const hasLineLiff = Boolean(lineLiffId) && !lineLiffId.includes('your-liff');
+
 export const config = {
   appTitle: import.meta.env.VITE_APP_TITLE || 'HydroMonitor - ระบบติดตามคุณภาพน้ำเสีย',
   appVersion: import.meta.env.VITE_APP_VERSION || '1.2.0',
@@ -23,6 +26,8 @@ export const config = {
   supabaseUrl,
   supabaseAnonKey,
   hasValidSupabase,
+  lineLiffId,
+  hasLineLiff,
   // ถ้าตั้ง VITE_ENABLE_MOCK=false และมี supabase config ครบ ให้ใช้ข้อมูลจริง
   isMockEnabled: !hasValidSupabase || import.meta.env.VITE_ENABLE_MOCK === 'true',
   refreshInterval: Number(import.meta.env.VITE_REFRESH_INTERVAL) || 5000,
