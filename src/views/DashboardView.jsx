@@ -98,26 +98,15 @@ export default function DashboardView() {
         border: isLight ? 'rgba(100, 116, 139, 0.28)' : 'rgba(148, 163, 184, 0.28)',
       };
     }
-    const isCritical =
-      (afterPh !== null && (afterPh < 5 || afterPh > 9)) ||
-      (afterDo !== null && afterDo < 3);
-    if (isCritical) {
+    const isAbnormal =
+      (afterPh !== null && (afterPh < 6 || afterPh > 8.5)) ||
+      (afterDo !== null && afterDo < 5);
+    if (isAbnormal) {
       return {
         label: t('status.critical'),
         color: isLight ? '#dc2626' : '#f87171',
         bg: isLight ? 'rgba(239, 68, 68, 0.10)' : 'rgba(248, 113, 113, 0.12)',
         border: isLight ? 'rgba(239, 68, 68, 0.28)' : 'rgba(248, 113, 113, 0.32)',
-      };
-    }
-    const isWarning =
-      (afterPh !== null && (afterPh < 6 || afterPh > 8.5)) ||
-      (afterDo !== null && afterDo < 5);
-    if (isWarning) {
-      return {
-        label: t('status.warning'),
-        color: isLight ? '#b45309' : '#facc15',
-        bg: isLight ? 'rgba(245, 158, 11, 0.10)' : 'rgba(250, 204, 21, 0.12)',
-        border: isLight ? 'rgba(245, 158, 11, 0.28)' : 'rgba(250, 204, 21, 0.32)',
       };
     }
     return {
