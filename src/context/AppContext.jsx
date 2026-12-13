@@ -47,6 +47,7 @@ import {
 import {
   parseRequestedViewFromUrl,
   clearDeepLinkParamsFromUrl,
+  shouldAutoInitLineOnLoad,
   initLineLiff,
   triggerLineLogin,
   getLineIdToken,
@@ -519,6 +520,8 @@ export function AppProvider({ children }) {
       if (cancelled || isSigningUpRef.current) return;
 
       if (mfaStatus.mfaRequired) {
+        setLineAuthLoading(false);
+        setLinePendingState(null);
         setMfaEnabled(true);
         setMfaFactorId(mfaStatus.factorId);
         setMfaPendingProfile(profile);
@@ -570,6 +573,8 @@ export function AppProvider({ children }) {
     }
 
     setAuthNotice('');
+    setLineAuthLoading(false);
+    setLinePendingState(null);
 
     // Live mode: Real Supabase Auth signInWithPassword + user_profiles verification
     if (!config.isMockEnabled) {
@@ -891,6 +896,7 @@ export function AppProvider({ children }) {
       return { ok: false, error: 'mock_mode' };
     }
     setAuthNotice('');
+    setLineAuthLoading(false);
     setLinePendingState(null);
     const { error } = await signInWithGoogleSupabase();
     if (error) {
@@ -924,11 +930,15 @@ export function AppProvider({ children }) {
     return { ok: true };
   }, []);
 
-  // Auto-authenticate when opened inside LINE App (Rich Menu) or returning from LINE Login redirect
+  // Auto-authenticate ONLY when opened inside LINE App (Rich Menu) or returning from LINE Login redirect
   useEffect(() => {
     if (config.isMockEnabled || !config.hasLineLiff) return;
-    if (authLoading || authSession?.user || isPasswordRecovery) return;
+    if (authLoading || authSession?.user || isPasswordRecovery || mfaRequired) {
+      setLineAuthLoading(false);
+      return;
+    }
     if (lineAutoInitAttemptedRef.current) return;
+    if (!shouldAutoInitLineOnLoad()) return;
 
     lineAutoInitAttemptedRef.current = true;
     let cancelled = false;
@@ -951,15 +961,16 @@ export function AppProvider({ children }) {
           }
         }
       } finally {
-        if (!cancelled) setLineAuthLoading(false);
+        setLineAuthLoading(false);
       }
     };
 
     autoInitLine();
     return () => {
       cancelled = true;
+      setLineAuthLoading(false);
     };
-  }, [authLoading, authSession, isPasswordRecovery, completeLineTokenExchange]);
+  }, [authLoading, authSession, isPasswordRecovery, mfaRequired, completeLineTokenExchange]);
 
   const loginWithLine = useCallback(async () => {
     if (config.isMockEnabled) {

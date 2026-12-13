@@ -346,13 +346,13 @@ export default function LoginView() {
           dangerouslySetInnerHTML={{ __html: t('login.subtitle') }}
         />
 
-        {/* LINE LIFF Auto-Login Loading State */}
-        {lineAuthLoading && !linePendingState ? (
+        {/* LINE LIFF Auto-Login Loading State (never mask 2FA or password reset forms) */}
+        {mode !== 'mfa' && mode !== 'reset' && lineAuthLoading && !linePendingState ? (
           <div className="line-loading-state">
             <RefreshCw size={22} className="spin-icon" style={{ color: '#06C755' }} />
             <p>{t('social.lineVerifying')}</p>
           </div>
-        ) : linePendingState ? (
+        ) : mode !== 'mfa' && mode !== 'reset' && linePendingState ? (
           <div className="line-pending-card">
             <div className="line-pending-profile">
               {linePendingState.lineProfile?.pictureUrl ? (

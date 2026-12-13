@@ -63,9 +63,36 @@ export function clearDeepLinkParamsFromUrl() {
 }
 
 /**
- * Initialize LINE LIFF SDK once (safe to call repeatedly)
+ * Detect whether the page was opened inside the LINE app (Rich Menu / LIFF)
+ * or is returning from a LINE Login redirect, so normal desktop browser visits
+ * never show an unnecessary LINE loading spinner.
  */
-export async function initLineLiff(liffId) {
+export function shouldAutoInitLineOnLoad(
+  search = typeof window !== 'undefined' ? window.location.search : '',
+  userAgent = typeof navigator !== 'undefined' ? navigator.userAgent : ''
+) {
+  if (/\bLine\//i.test(String(userAgent || '')) || /\bLIFF\b/i.test(String(userAgent || ''))) {
+    return true;
+  }
+  try {
+    const clean = String(search || '').startsWith('?') ? String(search).slice(1) : String(search || '');
+    const params = new URLSearchParams(clean);
+    if (
+      params.has('liff.state') ||
+      params.has('liffClientId') ||
+      params.has('liffRedirectUri') ||
+      (params.has('code') && params.has('state'))
+    ) {
+      return true;
+    }
+  } catch { }
+  return false;
+}
+
+/**
+ * Initialize LINE LIFF SDK once (safe to call repeatedly, with timeout guard)
+ */
+export async function initLineLiff(liffId, timeoutMs = 10000) {
   if (!liffId) {
     return { ready: false, isInClient: false, isLoggedIn: false, error: 'line_not_configured' };
   }
@@ -81,8 +108,11 @@ export async function initLineLiff(liffId) {
 
   if (!initPromise || initializedLiffId !== liffId) {
     initializedLiffId = liffId;
-    initPromise = liff
-      .init({ liffId })
+    const initCall = liff.init({ liffId });
+    const timeoutCall = new Promise((_, reject) =>
+      setTimeout(() => reject(new Error('line_init_timeout')), timeoutMs)
+    );
+    initPromise = Promise.race([initCall, timeoutCall])
       .then(() => {
         liffReady = true;
         return {
