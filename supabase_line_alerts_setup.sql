@@ -24,7 +24,8 @@ $$;
 -- 2. ตารางตั้งค่าการแจ้งเตือน LINE รายบุคคล (1 แถวต่อ 1 ผู้ใช้)
 CREATE TABLE IF NOT EXISTS public.user_alert_settings (
     user_id BIGINT PRIMARY KEY REFERENCES public.user_profiles(user_id) ON DELETE CASCADE,
-    enabled BOOLEAN NOT NULL DEFAULT true,
+    -- ปิดไว้เป็นค่าเริ่มต้น (opt-in) ให้ผู้ใช้แต่ละคนเข้ามากดเปิดรับแจ้งเตือนเองเมื่อพร้อม
+    enabled BOOLEAN NOT NULL DEFAULT false,
     ph_min DOUBLE PRECISION NOT NULL DEFAULT 6.0,
     ph_max DOUBLE PRECISION NOT NULL DEFAULT 8.5,
     do_min DOUBLE PRECISION NOT NULL DEFAULT 5.0,

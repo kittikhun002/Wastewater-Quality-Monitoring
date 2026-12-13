@@ -1257,12 +1257,10 @@ export function AppProvider({ children }) {
     };
   }, [isAuthenticated, user?.id]);
 
-  // Auto-load personal LINE alert settings whenever modal opens or user logs in
+  // Auto-load personal LINE alert settings on login and whenever modal opens
   useEffect(() => {
     if (!isAuthenticated || !user?.id) return;
-    if (isAlertModalOpen) {
-      loadMyAlertSettings();
-    }
+    loadMyAlertSettings();
   }, [isAuthenticated, user?.id, isAlertModalOpen, loadMyAlertSettings]);
 
   const logout = useCallback(async () => {

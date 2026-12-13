@@ -48,7 +48,7 @@ export default function LineAlertSettingsModal() {
     unlinkLineAccountForAlerts,
   } = useApp();
 
-  const [enabled, setEnabled] = useState(true);
+  const [enabled, setEnabled] = useState(false);
   const [phMin, setPhMin] = useState('6.0');
   const [phMax, setPhMax] = useState('8.5');
   const [doMin, setDoMin] = useState('5.0');
@@ -66,7 +66,7 @@ export default function LineAlertSettingsModal() {
   // Sync form fields from loaded alertSettings whenever modal opens or settings refresh
   useEffect(() => {
     if (!isAlertModalOpen) return;
-    setEnabled(alertSettings.enabled !== false);
+    setEnabled(Boolean(alertSettings.enabled));
     setPhMin(String(alertSettings.phMin ?? DEFAULT_USER_ALERT_SETTINGS.phMin));
     setPhMax(String(alertSettings.phMax ?? DEFAULT_USER_ALERT_SETTINGS.phMax));
     setDoMin(String(alertSettings.doMin ?? DEFAULT_USER_ALERT_SETTINGS.doMin));
@@ -154,7 +154,6 @@ export default function LineAlertSettingsModal() {
   };
 
   const handleResetDefaults = () => {
-    setEnabled(true);
     setPhMin(String(DEFAULT_USER_ALERT_SETTINGS.phMin));
     setPhMax(String(DEFAULT_USER_ALERT_SETTINGS.phMax));
     setDoMin(String(DEFAULT_USER_ALERT_SETTINGS.doMin));

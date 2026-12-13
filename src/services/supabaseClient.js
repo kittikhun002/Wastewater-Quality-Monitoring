@@ -1027,7 +1027,8 @@ export async function unenrollSupabaseMfaFactor(factorId) {
 // ==========================================
 
 export const DEFAULT_USER_ALERT_SETTINGS = Object.freeze({
-  enabled: true,
+  // Opt-in by default so alerts stay OFF until the user explicitly turns them on
+  enabled: false,
   phMin: 6.0,
   phMax: 8.5,
   doMin: 5.0,
@@ -1052,7 +1053,7 @@ function isMissingAlertTableError(error) {
 function formatAlertSettingsRow(row) {
   if (!row) return { ...DEFAULT_USER_ALERT_SETTINGS };
   return {
-    enabled: row.enabled !== undefined ? Boolean(row.enabled) : true,
+    enabled: row.enabled !== undefined ? Boolean(row.enabled) : false,
     phMin: toNullableNumber(row.ph_min) ?? DEFAULT_USER_ALERT_SETTINGS.phMin,
     phMax: toNullableNumber(row.ph_max) ?? DEFAULT_USER_ALERT_SETTINGS.phMax,
     doMin: toNullableNumber(row.do_min) ?? DEFAULT_USER_ALERT_SETTINGS.doMin,
