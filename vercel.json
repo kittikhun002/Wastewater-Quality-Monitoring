@@ -1,0 +1,19 @@
+{
+  "$schema": "https://openapi.vercel.sh/vercel.json",
+  "functions": {
+    "api/check-offline.js": {
+      "experimentalTriggers": [
+        {
+          "type": "schedule/v1beta"
+        }
+      ]
+    }
+  },
+  "schedules": {
+    "check-sensor-offline": {
+      "schedule": "*/15 * * * *",
+      "timezone": "Asia/Bangkok",
+      "function": "api/check-offline"
+    }
+  }
+}

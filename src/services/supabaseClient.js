@@ -1021,3 +1021,166 @@ export async function unenrollSupabaseMfaFactor(factorId) {
     return { data: null, error: err };
   }
 }
+
+// ==========================================
+// 7. Real-time LINE Alert Settings & Logs (ตารางใหม่ฝั่งเว็บเรา)
+// ==========================================
+
+export const DEFAULT_USER_ALERT_SETTINGS = Object.freeze({
+  enabled: true,
+  phMin: 6.0,
+  phMax: 8.5,
+  doMin: 5.0,
+  doMax: null,
+  offlineEnabled: true,
+  offlineMinutes: 30,
+  repeatMinutes: 0, // 0 = ส่งครั้งเดียวต่อเหตุการณ์ (ไม่ส่งซ้ำจนกว่าจะกลับปกติ)
+});
+
+function isMissingAlertTableError(error) {
+  if (!error) return false;
+  const code = String(error.code || '');
+  const msg = String(error.message || '').toLowerCase();
+  return (
+    code === '42P01' ||
+    code === 'PGRST205' ||
+    msg.includes('user_alert_settings') ||
+    msg.includes('line_alert_logs')
+  );
+}
+
+function formatAlertSettingsRow(row) {
+  if (!row) return { ...DEFAULT_USER_ALERT_SETTINGS };
+  return {
+    enabled: row.enabled !== undefined ? Boolean(row.enabled) : true,
+    phMin: toNullableNumber(row.ph_min) ?? DEFAULT_USER_ALERT_SETTINGS.phMin,
+    phMax: toNullableNumber(row.ph_max) ?? DEFAULT_USER_ALERT_SETTINGS.phMax,
+    doMin: toNullableNumber(row.do_min) ?? DEFAULT_USER_ALERT_SETTINGS.doMin,
+    doMax: toNullableNumber(row.do_max),
+    offlineEnabled: row.offline_enabled !== undefined ? Boolean(row.offline_enabled) : true,
+    offlineMinutes: toNullableNumber(row.offline_minutes) ?? DEFAULT_USER_ALERT_SETTINGS.offlineMinutes,
+    repeatMinutes: toNullableNumber(row.repeat_minutes) ?? DEFAULT_USER_ALERT_SETTINGS.repeatMinutes,
+    updatedAt: row.updated_at || null,
+  };
+}
+
+export async function getSupabaseMyAlertSettings(userId) {
+  if (!supabase || !userId) {
+    return { data: { ...DEFAULT_USER_ALERT_SETTINGS }, error: null, isMissingTable: false };
+  }
+  try {
+    const { data, error } = await supabase
+      .from('user_alert_settings')
+      .select('*')
+      .eq('user_id', userId)
+      .maybeSingle();
+
+    if (error) {
+      return {
+        data: { ...DEFAULT_USER_ALERT_SETTINGS },
+        error,
+        isMissingTable: isMissingAlertTableError(error),
+      };
+    }
+
+    return {
+      data: formatAlertSettingsRow(data),
+      error: null,
+      isMissingTable: false,
+    };
+  } catch (err) {
+    console.error('Error fetching alert settings:', err);
+    return { data: { ...DEFAULT_USER_ALERT_SETTINGS }, error: err, isMissingTable: false };
+  }
+}
+
+export async function upsertSupabaseMyAlertSettings(userId, settings) {
+  if (!supabase || !userId) {
+    return { data: null, error: new Error('Supabase is not configured'), isMissingTable: false };
+  }
+  try {
+    const payload = {
+      user_id: userId,
+      enabled: Boolean(settings.enabled),
+      ph_min: Number(settings.phMin),
+      ph_max: Number(settings.phMax),
+      do_min: Number(settings.doMin),
+      do_max: settings.doMax === null || settings.doMax === '' || settings.doMax === undefined
+        ? null
+        : Number(settings.doMax),
+      offline_enabled: Boolean(settings.offlineEnabled),
+      offline_minutes: Math.round(Number(settings.offlineMinutes)),
+      repeat_minutes: Math.round(Number(settings.repeatMinutes)),
+      // Reset states so updated personal ranges apply immediately on the next reading
+      last_water_state: 'normal',
+      last_offline_state: 'online',
+      updated_at: new Date().toISOString(),
+    };
+
+    const { data, error } = await supabase
+      .from('user_alert_settings')
+      .upsert(payload, { onConflict: 'user_id' })
+      .select('*')
+      .single();
+
+    if (error) {
+      return { data: null, error, isMissingTable: isMissingAlertTableError(error) };
+    }
+
+    return { data: formatAlertSettingsRow(data), error: null, isMissingTable: false };
+  } catch (err) {
+    console.error('Error saving alert settings:', err);
+    return { data: null, error: err, isMissingTable: false };
+  }
+}
+
+export async function getSupabaseMyAlertLogs(userId, limit = 15) {
+  if (!supabase || !userId) return { data: [], error: null, isMissingTable: false };
+  try {
+    const { data, error } = await supabase
+      .from('line_alert_logs')
+      .select('id, station_name, alert_type, severity, ph_value, do_value, measured_at, summary, delivery_status, error_message, created_at')
+      .eq('user_id', userId)
+      .order('created_at', { ascending: false })
+      .limit(limit);
+
+    if (error) {
+      return { data: [], error, isMissingTable: isMissingAlertTableError(error) };
+    }
+
+    return { data: data || [], error: null, isMissingTable: false };
+  } catch (err) {
+    console.error('Error fetching alert logs:', err);
+    return { data: [], error: err, isMissingTable: false };
+  }
+}
+
+export async function invokeLineAlertAction(payload) {
+  if (!supabase) return { ok: false, error: 'supabase_not_configured' };
+  try {
+    const { data: sessionData } = await supabase.auth.getSession();
+    const accessToken = sessionData?.session?.access_token;
+    if (!accessToken) {
+      return { ok: false, error: 'unauthorized' };
+    }
+
+    const res = await fetch('/api/line-alert-action', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${accessToken}`,
+      },
+      body: JSON.stringify(payload || {}),
+    });
+
+    const contentType = res.headers.get('content-type') || '';
+    if (!contentType.includes('application/json')) {
+      return { ok: false, error: 'alert_api_unavailable' };
+    }
+
+    return await res.json();
+  } catch (err) {
+    console.error('Error calling /api/line-alert-action:', err);
+    return { ok: false, error: 'alert_api_unavailable' };
+  }
+}

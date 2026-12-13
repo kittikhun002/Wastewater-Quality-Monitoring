@@ -6,6 +6,7 @@ const VALID_VIEWS = {
   manual: 'manual',
   pond3d: 'pond3d',
   '3d': 'pond3d',
+  alerts: 'alerts',
 };
 
 let initPromise = null;

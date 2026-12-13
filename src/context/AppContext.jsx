@@ -38,6 +38,11 @@ import {
   enrollSupabaseTotp,
   verifySupabaseMfaChallenge,
   unenrollSupabaseMfaFactor,
+  DEFAULT_USER_ALERT_SETTINGS,
+  getSupabaseMyAlertSettings,
+  upsertSupabaseMyAlertSettings,
+  getSupabaseMyAlertLogs,
+  invokeLineAlertAction,
 } from '../services/supabaseClient';
 import {
   parseRequestedViewFromUrl,
@@ -165,6 +170,15 @@ export function AppProvider({ children }) {
       : null
   );
   const lineAutoInitAttemptedRef = useRef(false);
+
+  // Per-user LINE Alert settings & logs
+  const [isAlertModalOpen, setIsAlertModalOpen] = useState(false);
+  const [alertSettings, setAlertSettings] = useState(() => ({ ...DEFAULT_USER_ALERT_SETTINGS }));
+  const [alertLogs, setAlertLogs] = useState([]);
+  const [alertSettingsLoading, setAlertSettingsLoading] = useState(false);
+  const [alertDbMissing, setAlertDbMissing] = useState(false);
+  const [alertLinkBanner, setAlertLinkBanner] = useState(null); // { type: 'success' | 'error', code: string } | null
+  const lineLinkProcessedRef = useRef(false);
 
   // Navigation
   const [currentView, setCurrentView] = useState('dashboard');
@@ -522,13 +536,18 @@ export function AppProvider({ children }) {
       setAuthNotice('');
       setUser(profile);
 
-      // Apply LINE Rich Menu / URL deep link (e.g. ?view=manual) safely based on user role
+      // Apply LINE Rich Menu / URL deep link (e.g. ?view=manual or ?view=alerts) safely based on user role
       if (requestedViewRef.current) {
         const requested = requestedViewRef.current;
         requestedViewRef.current = null;
         clearDeepLinkParamsFromUrl();
-        const safeTarget = requested === 'manual' && profile.role === 'viewer' ? 'dashboard' : requested;
-        setCurrentView(safeTarget);
+        if (requested === 'alerts') {
+          setCurrentView('dashboard');
+          setIsAlertModalOpen(true);
+        } else {
+          const safeTarget = requested === 'manual' && profile.role === 'viewer' ? 'dashboard' : requested;
+          setCurrentView(safeTarget);
+        }
       }
 
       setAuthLoading(false);
@@ -771,7 +790,12 @@ export function AppProvider({ children }) {
       const requested = requestedViewRef.current;
       requestedViewRef.current = null;
       clearDeepLinkParamsFromUrl();
-      setCurrentView(requested === 'manual' && finalProfile.role === 'viewer' ? 'dashboard' : requested);
+      if (requested === 'alerts') {
+        setCurrentView('dashboard');
+        setIsAlertModalOpen(true);
+      } else {
+        setCurrentView(requested === 'manual' && finalProfile.role === 'viewer' ? 'dashboard' : requested);
+      }
     } else {
       setCurrentView('dashboard');
     }
@@ -983,6 +1007,253 @@ export function AppProvider({ children }) {
     logoutLineLiff();
   }, []);
 
+  // Load current user's personal LINE alert settings & recent delivery logs
+  const loadMyAlertSettings = useCallback(async () => {
+    const activeUser = userRef.current;
+    if (!activeUser?.id) return { ok: false, error: 'not_authenticated' };
+
+    if (config.isMockEnabled) {
+      try {
+        const raw = localStorage.getItem(`hydroAlertSettings_${activeUser.id}`);
+        if (raw) {
+          setAlertSettings({ ...DEFAULT_USER_ALERT_SETTINGS, ...JSON.parse(raw) });
+        } else {
+          setAlertSettings({ ...DEFAULT_USER_ALERT_SETTINGS });
+        }
+      } catch {
+        setAlertSettings({ ...DEFAULT_USER_ALERT_SETTINGS });
+      }
+      setAlertLogs([]);
+      setAlertDbMissing(false);
+      return { ok: true };
+    }
+
+    setAlertSettingsLoading(true);
+    try {
+      const [settingsRes, logsRes] = await Promise.all([
+        getSupabaseMyAlertSettings(activeUser.id),
+        getSupabaseMyAlertLogs(activeUser.id, 15),
+      ]);
+
+      if (settingsRes.isMissingTable || logsRes.isMissingTable) {
+        setAlertDbMissing(true);
+      } else {
+        setAlertDbMissing(false);
+      }
+
+      if (settingsRes.data) {
+        setAlertSettings(settingsRes.data);
+      }
+      setAlertLogs(logsRes.data || []);
+      return { ok: !settingsRes.error, isMissingTable: settingsRes.isMissingTable };
+    } finally {
+      setAlertSettingsLoading(false);
+    }
+  }, []);
+
+  const saveMyAlertSettings = useCallback(async (nextSettings) => {
+    const activeUser = userRef.current;
+    if (!activeUser?.id) return { ok: false, error: 'not_authenticated' };
+
+    const phMin = Number(nextSettings.phMin);
+    const phMax = Number(nextSettings.phMax);
+    const doMin = Number(nextSettings.doMin);
+    const hasDoMax = nextSettings.doMax !== '' && nextSettings.doMax !== null && nextSettings.doMax !== undefined;
+    const doMax = hasDoMax ? Number(nextSettings.doMax) : null;
+    const offlineMinutes = Math.round(Number(nextSettings.offlineMinutes));
+    const repeatMinutes = Math.round(Number(nextSettings.repeatMinutes));
+
+    if (!Number.isFinite(phMin) || !Number.isFinite(phMax) || phMin < 0 || phMax > 14 || phMin >= phMax) {
+      return { ok: false, error: 'invalid_ph_range' };
+    }
+    if (!Number.isFinite(doMin) || doMin < 0 || doMin > 30) {
+      return { ok: false, error: 'invalid_do_range' };
+    }
+    if (doMax !== null && (!Number.isFinite(doMax) || doMax <= doMin || doMax > 30)) {
+      return { ok: false, error: 'invalid_do_range' };
+    }
+    if (!Number.isFinite(offlineMinutes) || offlineMinutes < 15 || offlineMinutes > 1440) {
+      return { ok: false, error: 'invalid_offline_minutes' };
+    }
+    if (!Number.isFinite(repeatMinutes) || repeatMinutes < 0 || repeatMinutes > 1440) {
+      return { ok: false, error: 'invalid_repeat_minutes' };
+    }
+
+    const normalized = {
+      enabled: Boolean(nextSettings.enabled),
+      phMin,
+      phMax,
+      doMin,
+      doMax,
+      offlineEnabled: Boolean(nextSettings.offlineEnabled),
+      offlineMinutes,
+      repeatMinutes,
+    };
+
+    if (config.isMockEnabled) {
+      setAlertSettings(normalized);
+      try {
+        localStorage.setItem(`hydroAlertSettings_${activeUser.id}`, JSON.stringify(normalized));
+      } catch { }
+      return { ok: true, data: normalized };
+    }
+
+    const res = await upsertSupabaseMyAlertSettings(activeUser.id, normalized);
+    if (res.error) {
+      if (res.isMissingTable) {
+        setAlertDbMissing(true);
+        return { ok: false, error: 'alerts_db_not_migrated' };
+      }
+      return { ok: false, error: 'save_failed' };
+    }
+
+    setAlertDbMissing(false);
+    setAlertSettings(res.data || normalized);
+    return { ok: true, data: res.data || normalized };
+  }, []);
+
+  const sendTestLineAlert = useCallback(async () => {
+    if (config.isMockEnabled) return { ok: false, error: 'mock_mode' };
+    const res = await invokeLineAlertAction({ action: 'test' });
+    await loadMyAlertSettings();
+    return res;
+  }, [loadMyAlertSettings]);
+
+  const linkLineAccountForAlerts = useCallback(async () => {
+    if (config.isMockEnabled) return { ok: false, error: 'mock_mode' };
+    if (!config.hasLineLiff) return { ok: false, error: 'line_not_configured' };
+
+    const status = await initLineLiff(config.lineLiffId);
+    if (!status.ready) {
+      return { ok: false, error: status.error || 'line_init_failed' };
+    }
+
+    if (!status.isLoggedIn) {
+      try {
+        sessionStorage.setItem('hydroPendingLineLink', '1');
+      } catch { }
+      const loginRes = await triggerLineLogin(config.lineLiffId);
+      if (!loginRes.ok) {
+        try {
+          sessionStorage.removeItem('hydroPendingLineLink');
+        } catch { }
+        return { ok: false, error: loginRes.error || 'line_init_failed' };
+      }
+      return { ok: true, redirecting: true };
+    }
+
+    const idToken = getLineIdToken();
+    if (!idToken) {
+      return { ok: false, error: 'line_openid_missing' };
+    }
+
+    const res = await invokeLineAlertAction({ action: 'link_line', idToken });
+    if (res?.ok && res.lineProfile) {
+      setUser((prev) =>
+        prev
+          ? {
+              ...prev,
+              lineUserId: res.lineProfile.lineUserId,
+              lineDisplayName: res.lineProfile.displayName,
+              avatarUrl: prev.avatarUrl || res.lineProfile.pictureUrl || null,
+            }
+          : prev
+      );
+      await loadMyAlertSettings();
+    }
+    return res;
+  }, [loadMyAlertSettings]);
+
+  const unlinkLineAccountForAlerts = useCallback(async () => {
+    if (config.isMockEnabled) return { ok: false, error: 'mock_mode' };
+    const res = await invokeLineAlertAction({ action: 'unlink_line' });
+    if (res?.ok) {
+      setUser((prev) =>
+        prev
+          ? {
+              ...prev,
+              lineUserId: null,
+              lineDisplayName: null,
+            }
+          : prev
+      );
+      logoutLineLiff();
+    }
+    return res;
+  }, []);
+
+  // Complete pending LINE link automatically after Email/Google user returns from LINE Login redirect
+  useEffect(() => {
+    if (!isAuthenticated || !user?.id || config.isMockEnabled || !config.hasLineLiff) return;
+    if (lineLinkProcessedRef.current) return;
+
+    let hasPendingLink = false;
+    try {
+      hasPendingLink = sessionStorage.getItem('hydroPendingLineLink') === '1';
+    } catch {
+      hasPendingLink = false;
+    }
+    if (!hasPendingLink) return;
+
+    lineLinkProcessedRef.current = true;
+    try {
+      sessionStorage.removeItem('hydroPendingLineLink');
+    } catch { }
+
+    let cancelled = false;
+    const finishPendingLink = async () => {
+      try {
+        const status = await initLineLiff(config.lineLiffId);
+        clearDeepLinkParamsFromUrl();
+        if (cancelled) return;
+        if (!status.ready || !status.isLoggedIn) {
+          setAlertLinkBanner({ type: 'error', code: 'line_auth_failed' });
+          setIsAlertModalOpen(true);
+          return;
+        }
+        const idToken = getLineIdToken();
+        if (!idToken) {
+          setAlertLinkBanner({ type: 'error', code: 'line_openid_missing' });
+          setIsAlertModalOpen(true);
+          return;
+        }
+        const res = await invokeLineAlertAction({ action: 'link_line', idToken });
+        if (cancelled) return;
+        if (res?.ok && res.lineProfile) {
+          setUser((prev) =>
+            prev
+              ? {
+                  ...prev,
+                  lineUserId: res.lineProfile.lineUserId,
+                  lineDisplayName: res.lineProfile.displayName,
+                  avatarUrl: prev.avatarUrl || res.lineProfile.pictureUrl || null,
+                }
+              : prev
+          );
+          setAlertLinkBanner({ type: 'success', code: 'line_linked' });
+        } else {
+          setAlertLinkBanner({ type: 'error', code: res?.error || 'link_line_failed' });
+        }
+        setIsAlertModalOpen(true);
+      } finally {
+        lineLinkProcessedRef.current = false;
+      }
+    };
+
+    finishPendingLink();
+    return () => {
+      cancelled = true;
+    };
+  }, [isAuthenticated, user?.id]);
+
+  // Auto-load personal LINE alert settings whenever modal opens or user logs in
+  useEffect(() => {
+    if (!isAuthenticated || !user?.id) return;
+    if (isAlertModalOpen) {
+      loadMyAlertSettings();
+    }
+  }, [isAuthenticated, user?.id, isAlertModalOpen, loadMyAlertSettings]);
+
   const logout = useCallback(async () => {
     const currentEmail = userRef.current?.email || 'unknown';
     // Log BEFORE signOut so the JWT is still valid for RLS insert into system_logs
@@ -994,6 +1265,10 @@ export function AppProvider({ children }) {
     }
     logoutLineLiff();
     setLinePendingState(null);
+    setIsAlertModalOpen(false);
+    setAlertSettings({ ...DEFAULT_USER_ALERT_SETTINGS });
+    setAlertLogs([]);
+    setAlertLinkBanner(null);
     setUser(null);
     setCurrentView('dashboard');
   }, [addLog]);
@@ -1802,6 +2077,19 @@ export function AppProvider({ children }) {
       clearLinePendingState,
       lineAuthLoading,
       linePendingState,
+      isAlertModalOpen,
+      setIsAlertModalOpen,
+      alertSettings,
+      alertLogs,
+      alertSettingsLoading,
+      alertDbMissing,
+      alertLinkBanner,
+      clearAlertLinkBanner: () => setAlertLinkBanner(null),
+      loadMyAlertSettings,
+      saveMyAlertSettings,
+      sendTestLineAlert,
+      linkLineAccountForAlerts,
+      unlinkLineAccountForAlerts,
       signUp,
       requestPasswordReset,
       completePasswordReset,
@@ -1869,6 +2157,17 @@ export function AppProvider({ children }) {
       clearLinePendingState,
       lineAuthLoading,
       linePendingState,
+      isAlertModalOpen,
+      alertSettings,
+      alertLogs,
+      alertSettingsLoading,
+      alertDbMissing,
+      alertLinkBanner,
+      loadMyAlertSettings,
+      saveMyAlertSettings,
+      sendTestLineAlert,
+      linkLineAccountForAlerts,
+      unlinkLineAccountForAlerts,
       signUp,
       requestPasswordReset,
       completePasswordReset,

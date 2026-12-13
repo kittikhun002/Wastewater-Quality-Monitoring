@@ -7,6 +7,7 @@ import {
   Users,
   Shield,
   ShieldCheck,
+  Bell,
   LogOut,
   Droplets,
   ChevronDown,
@@ -31,6 +32,8 @@ export default function TopNav() {
     user,
     mfaEnabled,
     setIsMfaModalOpen,
+    alertSettings,
+    setIsAlertModalOpen,
   } = useApp();
   const [openMenu, setOpenMenu] = useState(null); // 'admin' | 'user' | 'mobile' | null
   const rootRef = useRef(null);
@@ -154,6 +157,20 @@ export default function TopNav() {
         <div className="topnav-right">
           <TopControls />
 
+          <button
+            type="button"
+            className={`topnav-alert-btn${user?.lineUserId && alertSettings?.enabled ? ' active' : ''}`}
+            onClick={() => {
+              setOpenMenu(null);
+              setIsAlertModalOpen(true);
+            }}
+            aria-label={t('alerts.menuLabel')}
+            title={t('alerts.menuLabel')}
+          >
+            <Bell size={17} />
+            {user?.lineUserId && alertSettings?.enabled && <span className="alert-active-dot" />}
+          </button>
+
           <div className={`topnav-dropdown user${openMenu === 'user' ? ' open' : ''}`}>
             <button
               type="button"
@@ -177,6 +194,20 @@ export default function TopNav() {
                 </div>
               </div>
               <div className="topnav-sep" />
+              <button
+                type="button"
+                className="topnav-menu-item"
+                onClick={() => {
+                  setOpenMenu(null);
+                  setIsAlertModalOpen(true);
+                }}
+              >
+                <Bell size={16} style={{ color: user?.lineUserId && alertSettings?.enabled ? '#06C755' : undefined }} />
+                <span>{t('alerts.menuLabel')}</span>
+                <span className={`mfa-nav-pill ${user?.lineUserId && alertSettings?.enabled ? 'on' : 'off'}`}>
+                  {user?.lineUserId && alertSettings?.enabled ? t('mfa.on') : t('mfa.off')}
+                </span>
+              </button>
               {!config.isMockEnabled && (
                 <button
                   type="button"
@@ -225,6 +256,21 @@ export default function TopNav() {
             )}
           </nav>
           <div className="topnav-sep" />
+          <button
+            type="button"
+            className="topnav-menu-item"
+            style={{ marginBottom: 6 }}
+            onClick={() => {
+              setOpenMenu(null);
+              setIsAlertModalOpen(true);
+            }}
+          >
+            <Bell size={16} style={{ color: user?.lineUserId && alertSettings?.enabled ? '#06C755' : undefined }} />
+            <span>{t('alerts.menuLabel')}</span>
+            <span className={`mfa-nav-pill ${user?.lineUserId && alertSettings?.enabled ? 'on' : 'off'}`}>
+              {user?.lineUserId && alertSettings?.enabled ? t('mfa.on') : t('mfa.off')}
+            </span>
+          </button>
           {!config.isMockEnabled && (
             <button
               type="button"
