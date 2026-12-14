@@ -4,6 +4,7 @@ import TopControls from './components/TopControls';
 import TopNav from './components/TopNav';
 import TwoFactorModal from './components/TwoFactorModal';
 import LineAlertSettingsModal from './components/LineAlertSettingsModal';
+import DisplayThresholdsModal from './components/DisplayThresholdsModal';
 import LoginView from './views/LoginView';
 
 const DashboardView = lazy(() => import('./views/DashboardView'));
@@ -60,6 +61,7 @@ export default function App() {
           </main>
           <TwoFactorModal />
           <LineAlertSettingsModal />
+          <DisplayThresholdsModal />
         </section>
       )}
     </div>

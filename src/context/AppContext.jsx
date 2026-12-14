@@ -43,6 +43,11 @@ import {
   upsertSupabaseMyAlertSettings,
   getSupabaseMyAlertLogs,
   invokeLineAlertAction,
+  DEFAULT_DISPLAY_THRESHOLDS,
+  normalizeDisplayThresholds,
+  validateDisplayThresholds,
+  getSupabaseMyDisplayThresholds,
+  saveSupabaseMyDisplayThresholds,
 } from '../services/supabaseClient';
 import {
   parseRequestedViewFromUrl,
@@ -180,6 +185,11 @@ export function AppProvider({ children }) {
   const [alertDbMissing, setAlertDbMissing] = useState(false);
   const [alertLinkBanner, setAlertLinkBanner] = useState(null); // { type: 'success' | 'error', code: string } | null
   const lineLinkProcessedRef = useRef(false);
+
+  // Per-user Display Standard Thresholds (Dashboard + History Chart + 3D View)
+  const [displayThresholds, setDisplayThresholds] = useState(() => ({ ...DEFAULT_DISPLAY_THRESHOLDS }));
+  const [isThresholdsModalOpen, setIsThresholdsModalOpen] = useState(false);
+  const [thresholdsModalFocus, setThresholdsModalFocus] = useState(null); // 'after' | 'before' | null
 
   // Navigation
   const [currentView, setCurrentView] = useState('dashboard');
@@ -1263,6 +1273,80 @@ export function AppProvider({ children }) {
     loadMyAlertSettings();
   }, [isAuthenticated, user?.id, isAlertModalOpen, loadMyAlertSettings]);
 
+  // Auto-load per-user Display Standard Thresholds (localStorage immediate + Supabase sync)
+  useEffect(() => {
+    if (!isAuthenticated || !user?.id) {
+      setDisplayThresholds({ ...DEFAULT_DISPLAY_THRESHOLDS });
+      return;
+    }
+
+    const storageKey = `hydroDisplayThresholds_${user.id}`;
+    try {
+      const cached = localStorage.getItem(storageKey);
+      if (cached) {
+        setDisplayThresholds(normalizeDisplayThresholds(JSON.parse(cached)));
+      } else {
+        setDisplayThresholds({ ...DEFAULT_DISPLAY_THRESHOLDS });
+      }
+    } catch {
+      setDisplayThresholds({ ...DEFAULT_DISPLAY_THRESHOLDS });
+    }
+
+    if (config.isMockEnabled) return;
+
+    let cancelled = false;
+    getSupabaseMyDisplayThresholds(user.id).then((res) => {
+      if (cancelled) return;
+      if (res?.data) {
+        setDisplayThresholds(res.data);
+        try {
+          localStorage.setItem(storageKey, JSON.stringify(res.data));
+        } catch { }
+      }
+    });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [isAuthenticated, user?.id]);
+
+  const openThresholdsModal = useCallback((focus = null) => {
+    setThresholdsModalFocus(focus);
+    setIsThresholdsModalOpen(true);
+  }, []);
+
+  const saveMyDisplayThresholds = useCallback(async (nextThresholds) => {
+    const activeUser = userRef.current;
+    if (!activeUser?.id) return { ok: false, error: 'not_authenticated' };
+
+    const checked = validateDisplayThresholds(nextThresholds);
+    if (!checked.ok) {
+      return checked;
+    }
+
+    const normalized = checked.data;
+    setDisplayThresholds(normalized);
+    try {
+      localStorage.setItem(`hydroDisplayThresholds_${activeUser.id}`, JSON.stringify(normalized));
+    } catch { }
+
+    if (config.isMockEnabled) {
+      return { ok: true, data: normalized, syncedToCloud: false };
+    }
+
+    const res = await saveSupabaseMyDisplayThresholds(activeUser.id, normalized);
+    return {
+      ok: true,
+      data: normalized,
+      syncedToCloud: Boolean(res?.ok),
+      isMissingColumn: Boolean(res?.isMissingColumn),
+    };
+  }, []);
+
+  const resetMyDisplayThresholds = useCallback(async () => {
+    return saveMyDisplayThresholds(DEFAULT_DISPLAY_THRESHOLDS);
+  }, [saveMyDisplayThresholds]);
+
   const logout = useCallback(async () => {
     const currentEmail = userRef.current?.email || 'unknown';
     // Log BEFORE signOut so the JWT is still valid for RLS insert into system_logs
@@ -1278,6 +1362,9 @@ export function AppProvider({ children }) {
     setAlertSettings({ ...DEFAULT_USER_ALERT_SETTINGS });
     setAlertLogs([]);
     setAlertLinkBanner(null);
+    setIsThresholdsModalOpen(false);
+    setThresholdsModalFocus(null);
+    setDisplayThresholds({ ...DEFAULT_DISPLAY_THRESHOLDS });
     setUser(null);
     setCurrentView('dashboard');
   }, [addLog]);
@@ -2099,6 +2186,13 @@ export function AppProvider({ children }) {
       sendTestLineAlert,
       linkLineAccountForAlerts,
       unlinkLineAccountForAlerts,
+      displayThresholds,
+      isThresholdsModalOpen,
+      setIsThresholdsModalOpen,
+      thresholdsModalFocus,
+      openThresholdsModal,
+      saveMyDisplayThresholds,
+      resetMyDisplayThresholds,
       signUp,
       requestPasswordReset,
       completePasswordReset,
@@ -2177,6 +2271,12 @@ export function AppProvider({ children }) {
       sendTestLineAlert,
       linkLineAccountForAlerts,
       unlinkLineAccountForAlerts,
+      displayThresholds,
+      isThresholdsModalOpen,
+      thresholdsModalFocus,
+      openThresholdsModal,
+      saveMyDisplayThresholds,
+      resetMyDisplayThresholds,
       signUp,
       requestPasswordReset,
       completePasswordReset,

@@ -29,10 +29,13 @@ function shortTime(timestamp, lang) {
 }
 
 const phBad = (s) => s.ph !== null && (s.ph < s.std.ph[0] || s.ph > s.std.ph[1]);
-const doBad = (s) => s.do !== null && s.do < s.std.doMin;
+const doBad = (s) =>
+  s.do !== null &&
+  (s.do < s.std.doMin || (s.std.doMax !== null && s.std.doMax !== undefined && s.do > s.std.doMax));
 
-function buildStation(key, snapshot, historyData, devices, now) {
+function buildStation(key, snapshot, historyData, devices, now, customStd) {
   const def = STATIONS[key];
+  const std = customStd || def.std;
   const latest = def.mode === 'after' ? snapshot.after : snapshot.before;
   const device = (devices || []).find((d) => d.fromSupabase && !d.isTest && d.mode === def.mode) || null;
 
@@ -50,7 +53,7 @@ function buildStation(key, snapshot, historyData, devices, now) {
 
   const lastTs = Date.parse(latest.latestTimestamp);
   const online = device ? device.status === 'active' : Number.isFinite(lastTs) && now - lastTs <= ONLINE_WINDOW_MS;
-  const s = { key, ...def, ph: latest.ph, do: latest.do, timestamp: latest.latestTimestamp, device, history, online };
+  const s = { key, ...def, std, ph: latest.ph, do: latest.do, timestamp: latest.latestTimestamp, device, history, online };
   if (s.ph === null && s.do === null) s.status = 'nodata';
   else if (!online) s.status = 'offline';
   else if (phBad(s) || doBad(s)) s.status = 'alert';
@@ -62,7 +65,9 @@ function passRate(s) {
   const pts = s.history.filter((p) => p.ph !== null || p.do !== null);
   if (!pts.length) return null;
   const ok = pts.filter(
-    (p) => (p.ph === null || (p.ph >= s.std.ph[0] && p.ph <= s.std.ph[1])) && (p.do === null || p.do >= s.std.doMin)
+    (p) =>
+      (p.ph === null || (p.ph >= s.std.ph[0] && p.ph <= s.std.ph[1])) &&
+      (p.do === null || (p.do >= s.std.doMin && (s.std.doMax === null || s.std.doMax === undefined || p.do <= s.std.doMax)))
   ).length;
   return { ok, total: pts.length };
 }
@@ -163,7 +168,7 @@ function NextSlot({ t }) {
 }
 
 export default function Pond3DView() {
-  const { t, theme, language, historyData, devices, setCurrentView } = useApp();
+  const { t, theme, language, historyData, devices, setCurrentView, displayThresholds } = useApp();
   const hostRef = useRef(null);
   const sceneRef = useRef(null);
   const cardRefs = { pre: useRef(null), post: useRef(null) };
@@ -183,13 +188,22 @@ export default function Pond3DView() {
   }, []);
 
   const snapshot = useMemo(() => getLatestDashboardSnapshot(historyData, { excludeTestStations: true }), [historyData]);
-  const stations = useMemo(
-    () => ({
-      pre: buildStation('pre', snapshot, historyData, devices, now),
-      post: buildStation('post', snapshot, historyData, devices, now),
-    }),
-    [snapshot, historyData, devices, now]
-  );
+  const stations = useMemo(() => {
+    const preStd = {
+      ph: [displayThresholds.beforePhMin, displayThresholds.beforePhMax],
+      doMin: displayThresholds.beforeDoMin,
+      doMax: displayThresholds.beforeDoMax,
+    };
+    const postStd = {
+      ph: [displayThresholds.afterPhMin, displayThresholds.afterPhMax],
+      doMin: displayThresholds.afterDoMin,
+      doMax: displayThresholds.afterDoMax,
+    };
+    return {
+      pre: buildStation('pre', snapshot, historyData, devices, now, preStd),
+      post: buildStation('post', snapshot, historyData, devices, now, postStd),
+    };
+  }, [snapshot, historyData, devices, now, displayThresholds]);
 
   /* ---------- Scene lifecycle ---------- */
   useEffect(() => {
@@ -338,13 +352,21 @@ export default function Pond3DView() {
                   </div>
                   <div className={`p3d-metric${doBad(s) && !dim ? ' bad' : ''}`}>
                     <label>
-                      DO <span>≥ {s.std.doMin}</span>
+                      DO <span>{s.std.doMax !== null && s.std.doMax !== undefined ? `${s.std.doMin}–${s.std.doMax}` : `≥ ${s.std.doMin}`}</span>
                     </label>
                     <div className="p3d-val">
                       {s.do === null ? '—' : s.do.toFixed(2)}
                       <small>mg/L</small>
                     </div>
-                    {s.do !== null && <RangeBar value={s.do} lo={s.std.doMin} hi={20} min={0} max={20} />}
+                    {s.do !== null && (
+                      <RangeBar
+                        value={s.do}
+                        lo={s.std.doMin}
+                        hi={s.std.doMax !== null && s.std.doMax !== undefined ? s.std.doMax : 20}
+                        min={0}
+                        max={20}
+                      />
+                    )}
                   </div>
                 </div>
                 <div className="p3d-card-foot">
@@ -448,8 +470,22 @@ export default function Pond3DView() {
                     <Sparkline points={sel.history} field="ph" min={4} max={10} lo={sel.std.ph[0]} hi={sel.std.ph[1]} color={color} />
                   </div>
                   <div className="p3d-chart">
-                    <div className="lbl"><span>DO (mg/L) · {t('p3d.standard')} ≥ {sel.std.doMin}</span><b>{sel.do === null ? '—' : sel.do.toFixed(2)}</b></div>
-                    <Sparkline points={sel.history} field="do" min={0} max={12} lo={sel.std.doMin} hi={12} color={color} />
+                    <div className="lbl">
+                      <span>
+                        DO (mg/L) · {t('p3d.standard')}{' '}
+                        {sel.std.doMax !== null && sel.std.doMax !== undefined ? `${sel.std.doMin}–${sel.std.doMax}` : `≥ ${sel.std.doMin}`}
+                      </span>
+                      <b>{sel.do === null ? '—' : sel.do.toFixed(2)}</b>
+                    </div>
+                    <Sparkline
+                      points={sel.history}
+                      field="do"
+                      min={0}
+                      max={Math.max(12, sel.std.doMax || 0)}
+                      lo={sel.std.doMin}
+                      hi={sel.std.doMax !== null && sel.std.doMax !== undefined ? sel.std.doMax : Math.max(12, sel.std.doMax || 0)}
+                      color={color}
+                    />
                   </div>
                   {sel.history.length < 2 && <div className="p3d-empty">{t('p3d.notEnoughData')}</div>}
                 </div>

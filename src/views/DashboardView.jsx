@@ -8,6 +8,7 @@ import {
   Clock,
   WifiOff,
   ShieldCheck,
+  SlidersHorizontal,
 } from 'lucide-react';
 import { useApp } from '../context/AppContext';
 import GaugeChart from '../components/GaugeChart';
@@ -69,6 +70,8 @@ export default function DashboardView() {
     mfaBannerDismissed,
     dismissMfaBanner,
     setIsMfaModalOpen,
+    displayThresholds,
+    openThresholdsModal,
   } = useApp();
 
   // Extract all latest values for both "หลังบำบัด" & "ก่อนบำบัด" (excluding test stations)
@@ -99,8 +102,11 @@ export default function DashboardView() {
       };
     }
     const isAbnormal =
-      (afterPh !== null && (afterPh < 6 || afterPh > 8.5)) ||
-      (afterDo !== null && afterDo < 5);
+      (afterPh !== null &&
+        (afterPh < displayThresholds.afterPhMin || afterPh > displayThresholds.afterPhMax)) ||
+      (afterDo !== null &&
+        (afterDo < displayThresholds.afterDoMin ||
+          (displayThresholds.afterDoMax !== null && afterDo > displayThresholds.afterDoMax)));
     if (isAbnormal) {
       return {
         label: t('status.critical'),
@@ -115,7 +121,7 @@ export default function DashboardView() {
       bg: isLight ? 'rgba(22, 163, 74, 0.10)' : 'rgba(74, 222, 128, 0.12)',
       border: isLight ? 'rgba(22, 163, 74, 0.28)' : 'rgba(74, 222, 128, 0.28)',
     };
-  }, [afterPh, afterDo, t, theme]);
+  }, [afterPh, afterDo, displayThresholds, t, theme]);
 
   const isLight = theme === 'light';
   const phColor = isLight ? '#0284c7' : '#38bdf8';
@@ -142,6 +148,15 @@ export default function DashboardView() {
         </div>
 
         <div className="actions">
+          <button
+            type="button"
+            className="btn btn-ghost"
+            onClick={() => openThresholdsModal(null)}
+            title={t('thresholds.editBtn')}
+          >
+            <SlidersHorizontal size={15} />
+            <span>{t('thresholds.editBtn')}</span>
+          </button>
           {!config.isMockEnabled && (
             <button
               type="button"
@@ -270,9 +285,10 @@ export default function DashboardView() {
             max={14}
             unit="pH"
             color={phColor}
-            alertLow={6}
-            alertHigh={8.5}
+            alertLow={displayThresholds.afterPhMin}
+            alertHigh={displayThresholds.afterPhMax}
             alertColor={dangerColor}
+            onEditRange={() => openThresholdsModal('after')}
           />
 
           <GaugeChart
@@ -281,8 +297,10 @@ export default function DashboardView() {
             max={15}
             unit="mg/L"
             color={doColor}
-            alertLow={5}
+            alertLow={displayThresholds.afterDoMin}
+            alertHigh={displayThresholds.afterDoMax}
             alertColor={isLight ? '#b45309' : '#facc15'}
+            onEditRange={() => openThresholdsModal('after')}
           />
 
           <ParamsCard
@@ -311,9 +329,10 @@ export default function DashboardView() {
             max={14}
             unit="pH"
             color={beforeColor}
-            alertLow={6}
-            alertHigh={8.5}
+            alertLow={displayThresholds.beforePhMin}
+            alertHigh={displayThresholds.beforePhMax}
             alertColor={dangerColor}
+            onEditRange={() => openThresholdsModal('before')}
           />
 
           <GaugeChart
@@ -322,8 +341,10 @@ export default function DashboardView() {
             max={15}
             unit="mg/L"
             color={beforeDoColor}
-            alertLow={2}
+            alertLow={displayThresholds.beforeDoMin}
+            alertHigh={displayThresholds.beforeDoMax}
             alertColor={isLight ? '#b45309' : '#facc15'}
+            onEditRange={() => openThresholdsModal('before')}
           />
 
           <ParamsCard

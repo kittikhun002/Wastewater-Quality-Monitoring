@@ -1185,3 +1185,168 @@ export async function invokeLineAlertAction(payload) {
     return { ok: false, error: 'alert_api_unavailable' };
   }
 }
+
+// ==========================================
+// 8. Per-User Display Standard Thresholds (Dashboard + History + 3D)
+// ==========================================
+
+export const DEFAULT_DISPLAY_THRESHOLDS = Object.freeze({
+  afterPhMin: 6.0,
+  afterPhMax: 8.5,
+  afterDoMin: 5.0,
+  afterDoMax: null,
+  beforePhMin: 6.0,
+  beforePhMax: 8.5,
+  beforeDoMin: 2.0,
+  beforeDoMax: null,
+});
+
+export function validateDisplayThresholds(raw = {}) {
+  const afterPhMin = toNullableNumber(raw.afterPhMin);
+  const afterPhMax = toNullableNumber(raw.afterPhMax);
+  const afterDoMin = toNullableNumber(raw.afterDoMin);
+  const afterDoMax = toNullableNumber(raw.afterDoMax);
+
+  const beforePhMin = toNullableNumber(raw.beforePhMin);
+  const beforePhMax = toNullableNumber(raw.beforePhMax);
+  const beforeDoMin = toNullableNumber(raw.beforeDoMin);
+  const beforeDoMax = toNullableNumber(raw.beforeDoMax);
+
+  if (afterPhMin === null || afterPhMax === null || afterPhMin < 0 || afterPhMax > 14 || afterPhMin >= afterPhMax) {
+    return { ok: false, error: 'invalid_after_ph' };
+  }
+  if (afterDoMin === null || afterDoMin < 0 || afterDoMin > 30) {
+    return { ok: false, error: 'invalid_after_do' };
+  }
+  if (afterDoMax !== null && (afterDoMax <= afterDoMin || afterDoMax > 30)) {
+    return { ok: false, error: 'invalid_after_do' };
+  }
+  if (beforePhMin === null || beforePhMax === null || beforePhMin < 0 || beforePhMax > 14 || beforePhMin >= beforePhMax) {
+    return { ok: false, error: 'invalid_before_ph' };
+  }
+  if (beforeDoMin === null || beforeDoMin < 0 || beforeDoMin > 30) {
+    return { ok: false, error: 'invalid_before_do' };
+  }
+  if (beforeDoMax !== null && (beforeDoMax <= beforeDoMin || beforeDoMax > 30)) {
+    return { ok: false, error: 'invalid_before_do' };
+  }
+
+  return {
+    ok: true,
+    data: {
+      afterPhMin,
+      afterPhMax,
+      afterDoMin,
+      afterDoMax,
+      beforePhMin,
+      beforePhMax,
+      beforeDoMin,
+      beforeDoMax,
+    },
+  };
+}
+
+export function normalizeDisplayThresholds(raw = null) {
+  if (!raw || typeof raw !== 'object') return { ...DEFAULT_DISPLAY_THRESHOLDS };
+  const merged = {
+    ...DEFAULT_DISPLAY_THRESHOLDS,
+    ...raw,
+  };
+  const checked = validateDisplayThresholds(merged);
+  return checked.ok ? checked.data : { ...DEFAULT_DISPLAY_THRESHOLDS };
+}
+
+function isMissingDisplayThresholdsColumnError(error) {
+  if (!error) return false;
+  const code = String(error.code || '');
+  const msg = String(error.message || '').toLowerCase();
+  return (
+    code === '42703' ||
+    code === '42P01' ||
+    code === 'PGRST204' ||
+    code === 'PGRST205' ||
+    msg.includes('display_thresholds') ||
+    msg.includes('user_alert_settings')
+  );
+}
+
+export async function getSupabaseMyDisplayThresholds(userId) {
+  if (!supabase || !userId) {
+    return { data: null, error: null, isMissingColumn: false };
+  }
+  try {
+    const { data, error } = await supabase
+      .from('user_alert_settings')
+      .select('display_thresholds')
+      .eq('user_id', userId)
+      .maybeSingle();
+
+    if (error) {
+      if (isMissingDisplayThresholdsColumnError(error)) {
+        return { data: null, error: null, isMissingColumn: true };
+      }
+      return { data: null, error, isMissingColumn: false };
+    }
+
+    return {
+      data: data?.display_thresholds ? normalizeDisplayThresholds(data.display_thresholds) : null,
+      error: null,
+      isMissingColumn: false,
+    };
+  } catch (err) {
+    console.error('Error fetching display thresholds:', err);
+    return { data: null, error: err, isMissingColumn: false };
+  }
+}
+
+export async function saveSupabaseMyDisplayThresholds(userId, thresholds) {
+  if (!supabase || !userId) {
+    return { ok: false, error: new Error('Supabase is not configured'), isMissingColumn: false };
+  }
+  const normalized = normalizeDisplayThresholds(thresholds);
+  try {
+    const { data: existing, error: lookupErr } = await supabase
+      .from('user_alert_settings')
+      .select('user_id')
+      .eq('user_id', userId)
+      .maybeSingle();
+
+    if (lookupErr) {
+      return { ok: false, error: lookupErr, isMissingColumn: isMissingDisplayThresholdsColumnError(lookupErr) };
+    }
+
+    if (existing) {
+      const { error: updateErr } = await supabase
+        .from('user_alert_settings')
+        .update({
+          display_thresholds: normalized,
+          updated_at: new Date().toISOString(),
+        })
+        .eq('user_id', userId);
+
+      if (updateErr) {
+        return { ok: false, error: updateErr, isMissingColumn: isMissingDisplayThresholdsColumnError(updateErr) };
+      }
+      return { ok: true, data: normalized, isMissingColumn: false };
+    }
+
+    // Insert with enabled: false so saving dashboard display ranges never opts the user into LINE alerts unexpectedly
+    const { error: insertErr } = await supabase.from('user_alert_settings').insert([
+      {
+        user_id: userId,
+        enabled: false,
+        display_thresholds: normalized,
+        updated_at: new Date().toISOString(),
+      },
+    ]);
+
+    if (insertErr) {
+      return { ok: false, error: insertErr, isMissingColumn: isMissingDisplayThresholdsColumnError(insertErr) };
+    }
+
+    return { ok: true, data: normalized, isMissingColumn: false };
+  } catch (err) {
+    console.error('Error saving display thresholds:', err);
+    return { ok: false, error: err, isMissingColumn: false };
+  }
+}

@@ -1,6 +1,7 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { getRelativePosition } from 'chart.js/helpers';
 import { ChartJS, Interaction, ensureChartRegistered } from '../utils/chartSetup';
+import { useApp } from '../context/AppContext';
 
 ensureChartRegistered();
 
@@ -9,9 +10,9 @@ const COLORS = {
   light: { pre: '#d97706', post: '#0891b2' },
   dark: { pre: '#d9850a', post: '#14a7c4' },
 };
-const STD = {
-  pre: { ph: [6, 8.5], doMin: 2 },
-  post: { ph: [6, 8.5], doMin: 5 },
+const DEFAULT_STD = {
+  pre: { ph: [6, 8.5], doMin: 2, doMax: null },
+  post: { ph: [6, 8.5], doMin: 5, doMax: null },
 };
 const OK_BAND = { light: 'rgba(22, 163, 74, 0.08)', dark: 'rgba(74, 222, 128, 0.07)' };
 
@@ -128,7 +129,7 @@ function formatTooltipTitle(ts, viewMode, lang) {
 }
 
 // scaleSeries: ชุดข้อมูลที่ใช้คำนวณช่วงแกน (โหมดเปรียบเทียบซ้าย-ขวา ใช้ทั้งสองบ่อ ให้สเกลเท่ากัน)
-function MetricChart({ metric, series, scaleSeries, viewMode, lang, isLight, stdLabel, height = 230 }) {
+function MetricChart({ metric, series, scaleSeries, viewMode, lang, isLight, stdLabel, stdMap = DEFAULT_STD, height = 230 }) {
   const canvasRef = useRef(null);
 
   useEffect(() => {
@@ -152,19 +153,28 @@ function MetricChart({ metric, series, scaleSeries, viewMode, lang, isLight, std
     let bands;
     let lines;
     if (metric === 'ph') {
-      yMin = Math.floor(Math.min(5, ...allY));
-      yMax = Math.ceil(Math.max(9.5, ...allY));
-      bands = [{ lo: 6, hi: 8.5, color: OK_BAND[isLight ? 'light' : 'dark'] }];
+      const targetStd = stdMap[series[0].key] || DEFAULT_STD.post;
+      const phLo = targetStd.ph[0];
+      const phHi = targetStd.ph[1];
+      yMin = Math.max(0, Math.floor(Math.min(5, phLo - 0.5, ...allY)));
+      yMax = Math.min(14, Math.ceil(Math.max(9.5, phHi + 0.5, ...allY)));
+      bands = [{ lo: phLo, hi: phHi, color: OK_BAND[isLight ? 'light' : 'dark'] }];
       lines = [];
     } else {
+      const targetStd = stdMap[series[0].key] || DEFAULT_STD.post;
+      const maxRef = targetStd.doMax !== null ? targetStd.doMax : targetStd.doMin;
       yMin = 0;
-      yMax = Math.ceil((Math.max(10, ...allY) + 0.5) / 2) * 2; // ปัดขึ้นเป็นเลขคู่ ให้ tick ห่างเท่ากัน
+      yMax = Math.ceil((Math.max(10, maxRef + 1, ...allY) + 0.5) / 2) * 2; // ปัดขึ้นเป็นเลขคู่ ให้ tick ห่างเท่ากัน
       if (single) {
-        bands = [{ lo: STD[series[0].key].doMin, hi: yMax, color: OK_BAND[isLight ? 'light' : 'dark'] }];
+        const hi = targetStd.doMax !== null ? targetStd.doMax : yMax;
+        bands = [{ lo: targetStd.doMin, hi, color: OK_BAND[isLight ? 'light' : 'dark'] }];
         lines = [];
       } else {
         bands = [];
-        lines = series.map((s) => ({ y: STD[s.key].doMin, color: s.color, label: `${stdLabel} ${s.short} ≥ ${STD[s.key].doMin}` }));
+        lines = series.map((s) => {
+          const st = stdMap[s.key] || DEFAULT_STD.post;
+          return { y: st.doMin, color: s.color, label: `${stdLabel} ${s.short} ≥ ${st.doMin}` };
+        });
       }
     }
 
@@ -252,7 +262,7 @@ function MetricChart({ metric, series, scaleSeries, viewMode, lang, isLight, std
       plugins: [guidesPlugin],
     });
     return () => chart.destroy();
-  }, [metric, series, scaleSeries, viewMode, lang, isLight, stdLabel]);
+  }, [metric, series, scaleSeries, viewMode, lang, isLight, stdLabel, stdMap]);
 
   return (
     <div className="trend-canvas" style={{ height }}>
@@ -261,21 +271,42 @@ function MetricChart({ metric, series, scaleSeries, viewMode, lang, isLight, std
   );
 }
 
-function summarize(points, key, metric) {
+function summarize(points, key, metric, stdMap = DEFAULT_STD) {
   const vals = points.filter((p) => p.y !== null);
   if (!vals.length) return null;
   const last = vals[vals.length - 1].y;
   const avg = vals.reduce((a, p) => a + p.y, 0) / vals.length;
-  const std = STD[key];
-  const ok = vals.filter((p) => (metric === 'ph' ? p.y >= std.ph[0] && p.y <= std.ph[1] : p.y >= std.doMin)).length;
+  const std = stdMap[key] || DEFAULT_STD.post;
+  const ok = vals.filter((p) =>
+    metric === 'ph'
+      ? p.y >= std.ph[0] && p.y <= std.ph[1]
+      : p.y >= std.doMin && (std.doMax === null || p.y <= std.doMax)
+  ).length;
   return { last, avg, pass: Math.round((ok / vals.length) * 100) };
 }
 
 export default function PondTrendChart({ afterData, beforeData, viewMode, language, theme, t }) {
+  const { displayThresholds } = useApp();
   const [pond, setPond] = useState(() => localStorage.getItem('historyPond') || 'compare');
   useEffect(() => localStorage.setItem('historyPond', pond), [pond]);
   const isLight = theme === 'light';
   const palette = COLORS[isLight ? 'light' : 'dark'];
+
+  const stdMap = useMemo(
+    () => ({
+      pre: {
+        ph: [displayThresholds.beforePhMin, displayThresholds.beforePhMax],
+        doMin: displayThresholds.beforeDoMin,
+        doMax: displayThresholds.beforeDoMax,
+      },
+      post: {
+        ph: [displayThresholds.afterPhMin, displayThresholds.afterPhMax],
+        doMin: displayThresholds.afterDoMin,
+        doMax: displayThresholds.afterDoMax,
+      },
+    }),
+    [displayThresholds]
+  );
 
   const base = useMemo(
     () => ({
@@ -312,7 +343,7 @@ export default function PondTrendChart({ afterData, beforeData, viewMode, langua
         </h4>
         <div className="trend-stats">
           {series.map((s) => {
-            const sum = summarize(s.points, s.key, metric);
+            const sum = summarize(s.points, s.key, metric, stdMap);
             return (
               <div key={s.key} className="trend-stat">
                 <i style={{ background: s.color }} />
@@ -335,17 +366,22 @@ export default function PondTrendChart({ afterData, beforeData, viewMode, langua
         lang={language}
         isLight={isLight}
         stdLabel={t('hist.std')}
+        stdMap={stdMap}
         height={isCompare ? 210 : 230}
       />
     </div>
   );
 
-  const pondCharts = (k, shared) => (
-    <>
-      {panel('ph', seriesOf[k].ph, 'pH', `${t('hist.std')} 6–8.5`, shared ? seriesOf.both.ph : undefined)}
-      {panel('do', seriesOf[k].do, 'DO', `mg/L · ${t('hist.std')} ≥ ${STD[k].doMin}`, shared ? seriesOf.both.do : undefined)}
-    </>
-  );
+  const pondCharts = (k, shared) => {
+    const st = stdMap[k];
+    const doRangeLabel = st.doMax !== null ? `${st.doMin}–${st.doMax}` : `≥ ${st.doMin}`;
+    return (
+      <>
+        {panel('ph', seriesOf[k].ph, 'pH', `${t('hist.std')} ${st.ph[0]}–${st.ph[1]}`, shared ? seriesOf.both.ph : undefined)}
+        {panel('do', seriesOf[k].do, 'DO', `mg/L · ${t('hist.std')} ${doRangeLabel}`, shared ? seriesOf.both.do : undefined)}
+      </>
+    );
+  };
 
   return (
     <div className="glass-card trend-card">

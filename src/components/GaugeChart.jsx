@@ -1,4 +1,5 @@
 import React, { useEffect, useRef } from 'react';
+import { Pencil } from 'lucide-react';
 import { ChartJS, ensureChartRegistered } from '../utils/chartSetup';
 import { useApp } from '../context/AppContext';
 
@@ -12,7 +13,8 @@ function GaugeChart({
   color = '#38bdf8',
   alertLow = null,
   alertHigh = null,
-  alertColor = '#f87171'
+  alertColor = '#f87171',
+  onEditRange = null,
 }) {
   const { theme, t } = useApp();
   const canvasRef = useRef(null);
@@ -125,7 +127,19 @@ function GaugeChart({
       {rangeText && (
         <div className="gauge-range">
           <span>{t('gauge.range')}</span>
-          <strong>{rangeText} {unit}</strong>
+          {onEditRange ? (
+            <button
+              type="button"
+              className="gauge-range-edit"
+              onClick={onEditRange}
+              title={t('thresholds.editBtn')}
+            >
+              <strong>{rangeText} {unit}</strong>
+              <Pencil size={12} />
+            </button>
+          ) : (
+            <strong>{rangeText} {unit}</strong>
+          )}
         </div>
       )}
     </div>
