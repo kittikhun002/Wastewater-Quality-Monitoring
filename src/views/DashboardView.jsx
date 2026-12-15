@@ -18,6 +18,7 @@ import {
   formatHistoryTimestamp,
   formatRelativeTime,
 } from '../utils/calculations';
+import { getGaugeSeverity } from '../utils/thresholds';
 import config from '../config';
 
 function ParamBox({ label, value, unit, id, icon: Icon }) {
@@ -102,18 +103,31 @@ export default function DashboardView() {
         border: isLight ? 'rgba(100, 116, 139, 0.28)' : 'rgba(148, 163, 184, 0.28)',
       };
     }
-    const isAbnormal =
-      (afterPh !== null &&
-        (afterPh < displayThresholds.afterPhMin || afterPh > displayThresholds.afterPhMax)) ||
-      (afterDo !== null &&
-        (afterDo < displayThresholds.afterDoMin ||
-          (displayThresholds.afterDoMax !== null && afterDo > displayThresholds.afterDoMax)));
-    if (isAbnormal) {
+    const phSeverity = getGaugeSeverity(afterPh, {
+      alertLow: displayThresholds.afterPhMin,
+      alertHigh: displayThresholds.afterPhMax,
+      scaleMax: 14,
+    });
+    const doSeverity = getGaugeSeverity(afterDo, {
+      alertLow: displayThresholds.afterDoMin,
+      alertHigh: displayThresholds.afterDoMax,
+      scaleMax: 15,
+    });
+
+    if (phSeverity === 'critical' || doSeverity === 'critical') {
       return {
         label: t('status.critical'),
         color: isLight ? '#dc2626' : '#f87171',
         bg: isLight ? 'rgba(239, 68, 68, 0.10)' : 'rgba(248, 113, 113, 0.12)',
         border: isLight ? 'rgba(239, 68, 68, 0.28)' : 'rgba(248, 113, 113, 0.32)',
+      };
+    }
+    if (phSeverity === 'warn' || doSeverity === 'warn') {
+      return {
+        label: t('status.warning'),
+        color: isLight ? '#b45309' : '#facc15',
+        bg: isLight ? 'rgba(217, 119, 6, 0.10)' : 'rgba(250, 204, 21, 0.12)',
+        border: isLight ? 'rgba(217, 119, 6, 0.28)' : 'rgba(250, 204, 21, 0.32)',
       };
     }
     return {
@@ -125,10 +139,8 @@ export default function DashboardView() {
   }, [afterPh, afterDo, displayThresholds, t, theme]);
 
   const isLight = theme === 'light';
-  const phColor = isLight ? '#0284c7' : '#38bdf8';
-  const doColor = isLight ? '#0d9488' : '#2dd4bf';
-  const beforeColor = isLight ? '#d97706' : '#fbbf24';
-  const beforeDoColor = isLight ? '#ea580c' : '#fb923c';
+  const okColor = isLight ? '#16a34a' : '#22c55e';
+  const warnColor = isLight ? '#d97706' : '#facc15';
   const dangerColor = isLight ? '#dc2626' : '#f87171';
 
   return (
@@ -287,7 +299,8 @@ export default function DashboardView() {
             value={afterPh}
             max={14}
             unit="pH"
-            color={phColor}
+            color={okColor}
+            warnColor={warnColor}
             alertLow={displayThresholds.afterPhMin}
             alertHigh={displayThresholds.afterPhMax}
             alertColor={dangerColor}
@@ -299,10 +312,11 @@ export default function DashboardView() {
             value={afterDo}
             max={15}
             unit="mg/L"
-            color={doColor}
+            color={okColor}
+            warnColor={warnColor}
             alertLow={displayThresholds.afterDoMin}
             alertHigh={displayThresholds.afterDoMax}
-            alertColor={isLight ? '#b45309' : '#facc15'}
+            alertColor={dangerColor}
             onEditRange={() => openThresholdsModal('after')}
           />
 
@@ -331,7 +345,8 @@ export default function DashboardView() {
             value={beforePh}
             max={14}
             unit="pH"
-            color={beforeColor}
+            color={okColor}
+            warnColor={warnColor}
             alertLow={displayThresholds.beforePhMin}
             alertHigh={displayThresholds.beforePhMax}
             alertColor={dangerColor}
@@ -343,10 +358,11 @@ export default function DashboardView() {
             value={beforeDo}
             max={15}
             unit="mg/L"
-            color={beforeDoColor}
+            color={okColor}
+            warnColor={warnColor}
             alertLow={displayThresholds.beforeDoMin}
             alertHigh={displayThresholds.beforeDoMax}
-            alertColor={isLight ? '#b45309' : '#facc15'}
+            alertColor={dangerColor}
             onEditRange={() => openThresholdsModal('before')}
           />
 

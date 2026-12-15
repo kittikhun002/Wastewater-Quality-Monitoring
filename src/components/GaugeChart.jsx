@@ -1,6 +1,7 @@
 import React, { useEffect, useRef } from 'react';
 import { Pencil } from 'lucide-react';
 import { ChartJS, ensureChartRegistered } from '../utils/chartSetup';
+import { getGaugeSeverity } from '../utils/thresholds';
 import { useApp } from '../context/AppContext';
 
 ensureChartRegistered();
@@ -10,9 +11,10 @@ function GaugeChart({
   max = 14,
   unit = '',
   title = '',
-  color = '#38bdf8',
+  color = '#22c55e',
   alertLow = null,
   alertHigh = null,
+  warnColor = '#facc15',
   alertColor = '#f87171',
   onEditRange = null,
 }) {
@@ -30,12 +32,13 @@ function GaugeChart({
   const isValid = Number.isFinite(numVal);
   const displayVal = isValid ? numVal.toFixed(2) : '-';
 
-  const isAlert = isValid && (
-    (alertLow !== null && numVal < alertLow) ||
-    (alertHigh !== null && numVal > alertHigh)
-  );
+  const severity = getGaugeSeverity(value, { alertLow, alertHigh, scaleMax: max });
+  const isWarn = severity === 'warn';
+  const isCritical = severity === 'critical';
+  const isAbnormal = isWarn || isCritical;
 
-  const activeColor = isAlert ? alertColor : color;
+  const activeColor = isCritical ? alertColor : isWarn ? warnColor : color;
+  const badgeClass = isCritical ? 'alert' : isWarn ? 'warn' : 'ok';
   const isLight = theme === 'light';
   const trackColor = isLight ? 'rgba(15, 23, 42, 0.07)' : 'rgba(148, 163, 184, 0.12)';
 
@@ -104,8 +107,8 @@ function GaugeChart({
       <div className="card-head">
         {title && <h3>{title}</h3>}
         {isValid && (alertLow !== null || alertHigh !== null) && (
-          <span className={`gauge-state ${isAlert ? 'alert' : 'ok'}`}>
-            {isAlert ? t('gauge.alert') : t('gauge.normal')}
+          <span className={`gauge-state ${badgeClass}`}>
+            {isAbnormal ? t('gauge.alert') : t('gauge.normal')}
           </span>
         )}
       </div>
@@ -113,7 +116,7 @@ function GaugeChart({
       <div className="gauge-wrap">
         <canvas ref={canvasRef} />
         <div className="gauge-readout">
-          <span className="gauge-value" style={{ color: isAlert ? alertColor : 'var(--text-heading)' }}>
+          <span className="gauge-value" style={{ color: isAbnormal ? activeColor : 'var(--text-heading)' }}>
             {displayVal}
           </span>
           {unit && <span className="gauge-unit">{unit}</span>}

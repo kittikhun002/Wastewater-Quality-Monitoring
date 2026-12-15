@@ -111,3 +111,73 @@ export function resetStationStatesWaterOnly(stationStates = null) {
   }
   return next;
 }
+
+function clamp(val, min, max) {
+  return Math.max(min, Math.min(max, val));
+}
+
+function round2(val) {
+  return Math.round(val * 100) / 100;
+}
+
+/**
+ * Dynamically calculate yellow warning band widths outside the user's configured [alertLow, alertHigh] range.
+ * Scales smoothly whenever the user edits custom thresholds via the pencil button or LINE alert settings.
+ */
+export function getDynamicWarnMargins({ alertLow = null, alertHigh = null, scaleMax = 14 } = {}) {
+  const low = toNullableNumber(alertLow);
+  const high = toNullableNumber(alertHigh);
+  const maxScale = Number.isFinite(Number(scaleMax)) && Number(scaleMax) > 0 ? Number(scaleMax) : 14;
+  const maxCap = maxScale * 0.12;
+
+  let warnMarginLow = 0;
+  let warnMarginHigh = 0;
+
+  if (low !== null && high !== null && high > low) {
+    const span = high - low;
+    const base = clamp(span * 0.4, 0.25, maxCap);
+    warnMarginLow = low <= 0 ? 0 : Math.min(base, low * 0.8);
+    warnMarginHigh = high >= maxScale ? 0 : Math.min(base, (maxScale - high) * 0.8);
+  } else if (low !== null) {
+    const base = clamp(low * 0.3, 0.3, maxCap);
+    warnMarginLow = low <= 0 ? 0 : Math.min(base, low * 0.8);
+  } else if (high !== null) {
+    const base = clamp(high * 0.3, 0.25, maxCap);
+    warnMarginHigh = high >= maxScale ? 0 : Math.min(base, (maxScale - high) * 0.8);
+  }
+
+  return {
+    warnMarginLow: round2(warnMarginLow),
+    warnMarginHigh: round2(warnMarginHigh),
+  };
+}
+
+/**
+ * Classify a gauge reading into 3 traffic-light tiers:
+ * - 'normal'   (green):  within [alertLow, alertHigh]
+ * - 'warn'     (yellow): just outside the normal range within dynamic margin
+ * - 'critical' (red):    far outside the normal range (beyond dynamic margin)
+ * - 'empty':             missing / non-numeric reading
+ */
+export function getGaugeSeverity(value, { alertLow = null, alertHigh = null, scaleMax = 14 } = {}) {
+  const numVal = toNullableNumber(value);
+  if (numVal === null) return 'empty';
+
+  const low = toNullableNumber(alertLow);
+  const high = toNullableNumber(alertHigh);
+  if (low === null && high === null) return 'normal';
+
+  const { warnMarginLow, warnMarginHigh } = getDynamicWarnMargins({
+    alertLow: low,
+    alertHigh: high,
+    scaleMax,
+  });
+
+  if (low !== null && numVal < low) {
+    return warnMarginLow > 0 && numVal >= low - warnMarginLow ? 'warn' : 'critical';
+  }
+  if (high !== null && numVal > high) {
+    return warnMarginHigh > 0 && numVal <= high + warnMarginHigh ? 'warn' : 'critical';
+  }
+  return 'normal';
+}

@@ -963,6 +963,11 @@ option {
   background: color-mix(in srgb, var(--ok) 14%, transparent);
 }
 
+.gauge-state.warn {
+  color: var(--warn);
+  background: color-mix(in srgb, var(--warn) 16%, transparent);
+}
+
 .gauge-state.alert {
   color: var(--danger);
   background: color-mix(in srgb, var(--danger) 14%, transparent);
