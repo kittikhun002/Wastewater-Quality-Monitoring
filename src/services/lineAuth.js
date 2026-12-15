@@ -43,14 +43,39 @@ export function parseRequestedViewFromUrl(search = '', hash = '') {
 }
 
 /**
- * Clean up ?view= and ?liff.state= params after deep-link navigation without reloading the page
+ * Parse optional ?unit=<id> deep-link param (including inside LINE LIFF's ?liff.state=...)
+ */
+export function parseRequestedUnitFromUrl(search = '', hash = '') {
+  const extractUnit = (queryStr) => {
+    if (!queryStr) return null;
+    const clean = queryStr.startsWith('?') ? queryStr.slice(1) : queryStr;
+    const params = new URLSearchParams(clean);
+    const direct = String(params.get('unit') || '').trim();
+    if (/^\d+$/.test(direct)) return Number(direct);
+
+    const liffState = params.get('liff.state');
+    if (liffState) {
+      const idx = liffState.indexOf('?');
+      const nestedQuery = idx >= 0 ? liffState.slice(idx + 1) : liffState;
+      const nestedParams = new URLSearchParams(nestedQuery);
+      const nestedUnit = String(nestedParams.get('unit') || '').trim();
+      if (/^\d+$/.test(nestedUnit)) return Number(nestedUnit);
+    }
+    return null;
+  };
+
+  return extractUnit(search) || extractUnit(hash.includes('?') ? hash.slice(hash.indexOf('?')) : '');
+}
+
+/**
+ * Clean up ?view=, ?unit=, and ?liff.state= params after deep-link navigation without reloading the page
  */
 export function clearDeepLinkParamsFromUrl() {
   if (typeof window === 'undefined') return;
   try {
     const url = new URL(window.location.href);
     let changed = false;
-    for (const key of ['view', 'liff.state', 'code', 'state', 'liffClientId', 'liffRedirectUri']) {
+    for (const key of ['view', 'unit', 'liff.state', 'code', 'state', 'liffClientId', 'liffRedirectUri']) {
       if (url.searchParams.has(key)) {
         url.searchParams.delete(key);
         changed = true;

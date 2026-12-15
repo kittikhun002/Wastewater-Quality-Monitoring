@@ -1,5 +1,20 @@
 import { createClient } from '@supabase/supabase-js';
 import config from '../config';
+import {
+  DEFAULT_DISPLAY_THRESHOLDS,
+  validateDisplayThresholds,
+  normalizeDisplayThresholds,
+  mergeAfterThresholds,
+  resetStationStatesWaterOnly,
+} from '../utils/thresholds';
+
+export {
+  DEFAULT_DISPLAY_THRESHOLDS,
+  validateDisplayThresholds,
+  normalizeDisplayThresholds,
+  mergeAfterThresholds,
+  resetStationStatesWaterOnly,
+};
 
 // สร้าง Supabase Client (ถ้ายังไม่ได้ใส่ Key จะเป็น null เพื่อไม่ให้แอปแครช)
 export const supabase = config.hasValidSupabase
@@ -89,6 +104,7 @@ export function formatManualMeasurementRow(r) {
     dbId: r.id,
     hospitalId: r.hospital_id ?? 1,
     stationId: r.station_id ?? null,
+    unitId: r.unit_id ?? null,
     sensorRecordId: r.sensor_record_id ?? null,
     isTestStation: false,
     timestamp: r.measured_at,
@@ -408,11 +424,11 @@ export async function getSupabaseManualMeasurements(limit = 100, options = {}) {
   }
 }
 
-function isMissingSensorRecordColumnError(error) {
+function isMissingManualOptionalColumnError(error, colName) {
   if (!error) return false;
   const code = String(error.code || '');
   const msg = String(error.message || '').toLowerCase();
-  return (code === 'PGRST204' || code === '42703') && msg.includes('sensor_record_id');
+  return (code === 'PGRST204' || code === '42703') && msg.includes(colName);
 }
 
 export async function insertSupabaseManualMeasurement(record, meta = {}) {
@@ -420,6 +436,7 @@ export async function insertSupabaseManualMeasurement(record, meta = {}) {
   try {
     const isBefore = record.mode === 'before' || record.mode === 'pre';
     const linkedSensorId = record.sensorRecordId ?? meta.sensorRecordId ?? null;
+    const linkedUnitId = record.unitId ?? meta.unitId ?? null;
     const payload = {
       hospital_id: meta.hospitalId ?? 1,
       station_id: record.stationId ?? meta.stationId ?? null,
@@ -439,18 +456,33 @@ export async function insertSupabaseManualMeasurement(record, meta = {}) {
     if (linkedSensorId !== null && linkedSensorId !== undefined && linkedSensorId !== '') {
       payload.sensor_record_id = Number(linkedSensorId);
     }
+    if (linkedUnitId !== null && linkedUnitId !== undefined && linkedUnitId !== '' && Number.isFinite(Number(linkedUnitId))) {
+      payload.unit_id = Number(linkedUnitId);
+    }
 
+    let currentPayload = { ...payload };
     let { data, error } = await supabase
       .from('manual_measurements')
-      .insert([payload])
+      .insert([currentPayload])
       .select();
 
-    // Graceful fallback if supabase_manual_sensor_link.sql hasn't been executed yet
-    if (error && isMissingSensorRecordColumnError(error) && 'sensor_record_id' in payload) {
-      const { sensor_record_id, ...fallbackPayload } = payload;
+    // Graceful fallback if optional columns (unit_id / sensor_record_id) haven't been migrated yet
+    for (let attempt = 0; attempt < 2 && error; attempt += 1) {
+      if (isMissingManualOptionalColumnError(error, 'unit_id') && 'unit_id' in currentPayload) {
+        const { unit_id, ...rest } = currentPayload;
+        currentPayload = rest;
+      } else if (
+        isMissingManualOptionalColumnError(error, 'sensor_record_id') &&
+        'sensor_record_id' in currentPayload
+      ) {
+        const { sensor_record_id, ...rest } = currentPayload;
+        currentPayload = rest;
+      } else {
+        break;
+      }
       ({ data, error } = await supabase
         .from('manual_measurements')
-        .insert([fallbackPayload])
+        .insert([currentPayload])
         .select());
     }
 
@@ -1095,7 +1127,14 @@ export async function getSupabaseMyAlertSettings(userId) {
   }
 }
 
-export async function upsertSupabaseMyAlertSettings(userId, settings) {
+function isMissingOptionalColumnError(error, columnName) {
+  if (!error) return false;
+  const code = String(error.code || '');
+  const msg = String(error.message || '').toLowerCase();
+  return (code === '42703' || code === 'PGRST204') && msg.includes(String(columnName || '').toLowerCase());
+}
+
+export async function upsertSupabaseMyAlertSettings(userId, settings, syncedDisplayThresholds = null) {
   if (!supabase || !userId) {
     return { data: null, error: new Error('Supabase is not configured'), isMissingTable: false };
   }
@@ -1114,21 +1153,57 @@ export async function upsertSupabaseMyAlertSettings(userId, settings) {
       repeat_minutes: Math.round(Number(settings.repeatMinutes)),
       // Reset states so updated personal ranges apply immediately on the next reading
       last_water_state: 'normal',
+      last_water_alert_at: null,
       last_offline_state: 'online',
+      last_offline_alert_at: null,
+      station_states: {},
       updated_at: new Date().toISOString(),
     };
 
-    const { data, error } = await supabase
-      .from('user_alert_settings')
-      .upsert(payload, { onConflict: 'user_id' })
-      .select('*')
-      .single();
+    if (syncedDisplayThresholds) {
+      payload.display_thresholds = normalizeDisplayThresholds(syncedDisplayThresholds);
+    }
+
+    let attemptPayload = { ...payload };
+    let data = null;
+    let error = null;
+
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      ({ data, error } = await supabase
+        .from('user_alert_settings')
+        .upsert(attemptPayload, { onConflict: 'user_id' })
+        .select('*')
+        .single());
+
+      if (!error) break;
+      if ('display_thresholds' in attemptPayload && isMissingOptionalColumnError(error, 'display_thresholds')) {
+        delete attemptPayload.display_thresholds;
+        continue;
+      }
+      if ('station_states' in attemptPayload && isMissingOptionalColumnError(error, 'station_states')) {
+        delete attemptPayload.station_states;
+        continue;
+      }
+      break;
+    }
 
     if (error) {
       return { data: null, error, isMissingTable: isMissingAlertTableError(error) };
     }
 
-    return { data: formatAlertSettingsRow(data), error: null, isMissingTable: false };
+    return {
+      data: formatAlertSettingsRow(data),
+      displayThresholds: data?.display_thresholds
+        ? mergeAfterThresholds(data.display_thresholds, {
+            phMin: data.ph_min,
+            phMax: data.ph_max,
+            doMin: data.do_min,
+            doMax: data.do_max,
+          })
+        : null,
+      error: null,
+      isMissingTable: false,
+    };
   } catch (err) {
     console.error('Error saving alert settings:', err);
     return { data: null, error: err, isMissingTable: false };
@@ -1190,72 +1265,6 @@ export async function invokeLineAlertAction(payload) {
 // 8. Per-User Display Standard Thresholds (Dashboard + History + 3D)
 // ==========================================
 
-export const DEFAULT_DISPLAY_THRESHOLDS = Object.freeze({
-  afterPhMin: 6.0,
-  afterPhMax: 8.5,
-  afterDoMin: 5.0,
-  afterDoMax: null,
-  beforePhMin: 6.0,
-  beforePhMax: 8.5,
-  beforeDoMin: 2.0,
-  beforeDoMax: null,
-});
-
-export function validateDisplayThresholds(raw = {}) {
-  const afterPhMin = toNullableNumber(raw.afterPhMin);
-  const afterPhMax = toNullableNumber(raw.afterPhMax);
-  const afterDoMin = toNullableNumber(raw.afterDoMin);
-  const afterDoMax = toNullableNumber(raw.afterDoMax);
-
-  const beforePhMin = toNullableNumber(raw.beforePhMin);
-  const beforePhMax = toNullableNumber(raw.beforePhMax);
-  const beforeDoMin = toNullableNumber(raw.beforeDoMin);
-  const beforeDoMax = toNullableNumber(raw.beforeDoMax);
-
-  if (afterPhMin === null || afterPhMax === null || afterPhMin < 0 || afterPhMax > 14 || afterPhMin >= afterPhMax) {
-    return { ok: false, error: 'invalid_after_ph' };
-  }
-  if (afterDoMin === null || afterDoMin < 0 || afterDoMin > 30) {
-    return { ok: false, error: 'invalid_after_do' };
-  }
-  if (afterDoMax !== null && (afterDoMax <= afterDoMin || afterDoMax > 30)) {
-    return { ok: false, error: 'invalid_after_do' };
-  }
-  if (beforePhMin === null || beforePhMax === null || beforePhMin < 0 || beforePhMax > 14 || beforePhMin >= beforePhMax) {
-    return { ok: false, error: 'invalid_before_ph' };
-  }
-  if (beforeDoMin === null || beforeDoMin < 0 || beforeDoMin > 30) {
-    return { ok: false, error: 'invalid_before_do' };
-  }
-  if (beforeDoMax !== null && (beforeDoMax <= beforeDoMin || beforeDoMax > 30)) {
-    return { ok: false, error: 'invalid_before_do' };
-  }
-
-  return {
-    ok: true,
-    data: {
-      afterPhMin,
-      afterPhMax,
-      afterDoMin,
-      afterDoMax,
-      beforePhMin,
-      beforePhMax,
-      beforeDoMin,
-      beforeDoMax,
-    },
-  };
-}
-
-export function normalizeDisplayThresholds(raw = null) {
-  if (!raw || typeof raw !== 'object') return { ...DEFAULT_DISPLAY_THRESHOLDS };
-  const merged = {
-    ...DEFAULT_DISPLAY_THRESHOLDS,
-    ...raw,
-  };
-  const checked = validateDisplayThresholds(merged);
-  return checked.ok ? checked.data : { ...DEFAULT_DISPLAY_THRESHOLDS };
-}
-
 function isMissingDisplayThresholdsColumnError(error) {
   if (!error) return false;
   const code = String(error.code || '');
@@ -1277,19 +1286,37 @@ export async function getSupabaseMyDisplayThresholds(userId) {
   try {
     const { data, error } = await supabase
       .from('user_alert_settings')
-      .select('display_thresholds')
+      .select('display_thresholds, ph_min, ph_max, do_min, do_max')
       .eq('user_id', userId)
       .maybeSingle();
 
     if (error) {
       if (isMissingDisplayThresholdsColumnError(error)) {
+        // Fallback: still read authoritative after-treatment alert ranges even if display_thresholds column is missing
+        const fallbackRes = await supabase
+          .from('user_alert_settings')
+          .select('ph_min, ph_max, do_min, do_max')
+          .eq('user_id', userId)
+          .maybeSingle();
+        if (!fallbackRes.error && fallbackRes.data) {
+          return {
+            data: mergeAfterThresholds(null, fallbackRes.data),
+            error: null,
+            isMissingColumn: true,
+          };
+        }
         return { data: null, error: null, isMissingColumn: true };
       }
       return { data: null, error, isMissingColumn: false };
     }
 
+    if (!data) {
+      return { data: null, error: null, isMissingColumn: false };
+    }
+
+    // Keep after-treatment display ranges 100% synced with authoritative LINE alert columns (ph_min/ph_max/do_min/do_max)
     return {
-      data: data?.display_thresholds ? normalizeDisplayThresholds(data.display_thresholds) : null,
+      data: mergeAfterThresholds(data.display_thresholds, data),
       error: null,
       isMissingColumn: false,
     };
@@ -1305,48 +1332,258 @@ export async function saveSupabaseMyDisplayThresholds(userId, thresholds) {
   }
   const normalized = normalizeDisplayThresholds(thresholds);
   try {
-    const { data: existing, error: lookupErr } = await supabase
+    let existing = null;
+    let lookupErr = null;
+    ({ data: existing, error: lookupErr } = await supabase
       .from('user_alert_settings')
-      .select('user_id')
+      .select('user_id, ph_min, ph_max, do_min, do_max, station_states')
       .eq('user_id', userId)
-      .maybeSingle();
+      .maybeSingle());
+
+    if (lookupErr && isMissingOptionalColumnError(lookupErr, 'station_states')) {
+      ({ data: existing, error: lookupErr } = await supabase
+        .from('user_alert_settings')
+        .select('user_id, ph_min, ph_max, do_min, do_max')
+        .eq('user_id', userId)
+        .maybeSingle());
+    }
 
     if (lookupErr) {
       return { ok: false, error: lookupErr, isMissingColumn: isMissingDisplayThresholdsColumnError(lookupErr) };
     }
 
+    const nowIso = new Date().toISOString();
+
     if (existing) {
-      const { error: updateErr } = await supabase
-        .from('user_alert_settings')
-        .update({
-          display_thresholds: normalized,
-          updated_at: new Date().toISOString(),
-        })
-        .eq('user_id', userId);
+      const afterChanged =
+        toNullableNumber(existing.ph_min) !== normalized.afterPhMin ||
+        toNullableNumber(existing.ph_max) !== normalized.afterPhMax ||
+        toNullableNumber(existing.do_min) !== normalized.afterDoMin ||
+        toNullableNumber(existing.do_max) !== normalized.afterDoMax;
+
+      // Sync after-treatment ranges directly with LINE alert columns while preserving enabled & offline state
+      const updatePayload = {
+        display_thresholds: normalized,
+        ph_min: normalized.afterPhMin,
+        ph_max: normalized.afterPhMax,
+        do_min: normalized.afterDoMin,
+        do_max: normalized.afterDoMax,
+        updated_at: nowIso,
+      };
+
+      if (afterChanged) {
+        updatePayload.last_water_state = 'normal';
+        updatePayload.last_water_alert_at = null;
+        if ('station_states' in existing) {
+          updatePayload.station_states = resetStationStatesWaterOnly(existing.station_states);
+        }
+      }
+
+      let attemptPayload = { ...updatePayload };
+      let updateErr = null;
+      let missingDisplayCol = false;
+
+      for (let attempt = 0; attempt < 3; attempt += 1) {
+        ({ error: updateErr } = await supabase
+          .from('user_alert_settings')
+          .update(attemptPayload)
+          .eq('user_id', userId));
+
+        if (!updateErr) break;
+        if ('display_thresholds' in attemptPayload && isMissingOptionalColumnError(updateErr, 'display_thresholds')) {
+          delete attemptPayload.display_thresholds;
+          missingDisplayCol = true;
+          continue;
+        }
+        if ('station_states' in attemptPayload && isMissingOptionalColumnError(updateErr, 'station_states')) {
+          delete attemptPayload.station_states;
+          continue;
+        }
+        break;
+      }
 
       if (updateErr) {
         return { ok: false, error: updateErr, isMissingColumn: isMissingDisplayThresholdsColumnError(updateErr) };
       }
-      return { ok: true, data: normalized, isMissingColumn: false };
+      return { ok: true, data: normalized, isMissingColumn: missingDisplayCol };
     }
 
     // Insert with enabled: false so saving dashboard display ranges never opts the user into LINE alerts unexpectedly
-    const { error: insertErr } = await supabase.from('user_alert_settings').insert([
-      {
-        user_id: userId,
-        enabled: false,
-        display_thresholds: normalized,
-        updated_at: new Date().toISOString(),
-      },
-    ]);
+    const insertPayload = {
+      user_id: userId,
+      enabled: false,
+      ph_min: normalized.afterPhMin,
+      ph_max: normalized.afterPhMax,
+      do_min: normalized.afterDoMin,
+      do_max: normalized.afterDoMax,
+      display_thresholds: normalized,
+      updated_at: nowIso,
+    };
+
+    let attemptInsert = { ...insertPayload };
+    let insertErr = null;
+    let missingDisplayCol = false;
+
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      ({ error: insertErr } = await supabase.from('user_alert_settings').insert([attemptInsert]));
+      if (!insertErr) break;
+      if ('display_thresholds' in attemptInsert && isMissingOptionalColumnError(insertErr, 'display_thresholds')) {
+        delete attemptInsert.display_thresholds;
+        missingDisplayCol = true;
+        continue;
+      }
+      break;
+    }
 
     if (insertErr) {
       return { ok: false, error: insertErr, isMissingColumn: isMissingDisplayThresholdsColumnError(insertErr) };
     }
 
-    return { ok: true, data: normalized, isMissingColumn: false };
+    return { ok: true, data: normalized, isMissingColumn: missingDisplayCol };
   } catch (err) {
     console.error('Error saving display thresholds:', err);
     return { ok: false, error: err, isMissingColumn: false };
+  }
+}
+
+// ==========================================
+// 9. Treatment Units (ตารางฝั่งเว็บเรา public.treatment_units — จับคู่เซ็นเซอร์ก่อน/หลังบำบัด)
+// ==========================================
+
+function isMissingTreatmentUnitsTableError(error) {
+  if (!error) return false;
+  const code = String(error.code || '');
+  const msg = String(error.message || '').toLowerCase();
+  return code === '42P01' || code === 'PGRST205' || msg.includes('treatment_units');
+}
+
+function formatTreatmentUnitRow(row) {
+  return {
+    id: row.unit_id,
+    unitId: row.unit_id,
+    hospitalId: row.hospital_id ?? 1,
+    name: row.unit_name,
+    locationNote: row.location_note || '',
+    preStationId: row.pre_station_id ?? null,
+    postStationId: row.post_station_id ?? null,
+    isActive: row.is_active !== false,
+    isVirtual: false,
+    createdAt: row.created_at || null,
+    updatedAt: row.updated_at || null,
+  };
+}
+
+export async function getSupabaseTreatmentUnits() {
+  if (!supabase) return { data: null, error: null, isMissingTable: false };
+  try {
+    const { data, error } = await supabase
+      .from('treatment_units')
+      .select('unit_id, hospital_id, unit_name, location_note, pre_station_id, post_station_id, is_active, created_at, updated_at')
+      .order('unit_id', { ascending: true });
+
+    if (error) {
+      if (isMissingTreatmentUnitsTableError(error)) {
+        return { data: [], error: null, isMissingTable: true };
+      }
+      return { data: null, error, isMissingTable: false };
+    }
+
+    return {
+      data: (data || []).map(formatTreatmentUnitRow),
+      error: null,
+      isMissingTable: false,
+    };
+  } catch (err) {
+    console.error('Error fetching treatment_units:', err);
+    return { data: null, error: err, isMissingTable: false };
+  }
+}
+
+export async function insertSupabaseTreatmentUnit({
+  hospitalId = 1,
+  name,
+  locationNote = '',
+  preStationId = null,
+  postStationId = null,
+}) {
+  if (!supabase) return { data: null, error: new Error('Supabase is not configured'), isMissingTable: false };
+  try {
+    const payload = {
+      hospital_id: Number(hospitalId) || 1,
+      unit_name: String(name || '').trim(),
+      location_note: String(locationNote || '').trim() || null,
+      pre_station_id: preStationId !== null && preStationId !== '' ? Number(preStationId) : null,
+      post_station_id: postStationId !== null && postStationId !== '' ? Number(postStationId) : null,
+      is_active: true,
+      updated_at: new Date().toISOString(),
+    };
+
+    const { data, error } = await supabase
+      .from('treatment_units')
+      .insert([payload])
+      .select('unit_id, hospital_id, unit_name, location_note, pre_station_id, post_station_id, is_active, created_at, updated_at')
+      .single();
+
+    if (error) {
+      return { data: null, error, isMissingTable: isMissingTreatmentUnitsTableError(error) };
+    }
+    return { data: data ? formatTreatmentUnitRow(data) : null, error: null, isMissingTable: false };
+  } catch (err) {
+    console.error('Error inserting treatment_units:', err);
+    return { data: null, error: err, isMissingTable: false };
+  }
+}
+
+export async function updateSupabaseTreatmentUnit(unitId, updated) {
+  if (!supabase || !unitId) return { data: null, error: new Error('Invalid unit ID'), isMissingTable: false };
+  try {
+    const payload = {
+      updated_at: new Date().toISOString(),
+    };
+    if (updated.name !== undefined) payload.unit_name = String(updated.name || '').trim();
+    if (updated.locationNote !== undefined) payload.location_note = String(updated.locationNote || '').trim() || null;
+    if (updated.hospitalId !== undefined) payload.hospital_id = Number(updated.hospitalId) || 1;
+    if (updated.preStationId !== undefined) {
+      payload.pre_station_id =
+        updated.preStationId !== null && updated.preStationId !== '' ? Number(updated.preStationId) : null;
+    }
+    if (updated.postStationId !== undefined) {
+      payload.post_station_id =
+        updated.postStationId !== null && updated.postStationId !== '' ? Number(updated.postStationId) : null;
+    }
+
+    const { data, error } = await supabase
+      .from('treatment_units')
+      .update(payload)
+      .eq('unit_id', unitId)
+      .select('unit_id, hospital_id, unit_name, location_note, pre_station_id, post_station_id, is_active, created_at, updated_at')
+      .single();
+
+    if (error) {
+      return { data: null, error, isMissingTable: isMissingTreatmentUnitsTableError(error) };
+    }
+    return { data: data ? formatTreatmentUnitRow(data) : null, error: null, isMissingTable: false };
+  } catch (err) {
+    console.error('Error updating treatment_units:', err);
+    return { data: null, error: err, isMissingTable: false };
+  }
+}
+
+export async function deleteSupabaseTreatmentUnit(unitId) {
+  if (!supabase || !unitId) return { ok: false, error: new Error('Invalid unit ID'), isMissingTable: false };
+  try {
+    const { data, error } = await supabase
+      .from('treatment_units')
+      .delete()
+      .eq('unit_id', unitId)
+      .select('unit_id');
+
+    if (error) {
+      return { ok: false, error, isMissingTable: isMissingTreatmentUnitsTableError(error) };
+    }
+    return { ok: Array.isArray(data) && data.length > 0, error: null, isMissingTable: false };
+  } catch (err) {
+    console.error('Error deleting treatment_units:', err);
+    return { ok: false, error: err, isMissingTable: false };
   }
 }

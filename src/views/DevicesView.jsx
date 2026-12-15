@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useMemo, useState } from 'react';
 import {
   Plus,
   Trash2,
@@ -9,18 +9,78 @@ import {
   Building2,
   Hash,
   ShieldCheck,
+  Layers,
+  ExternalLink,
+  AlertCircle,
 } from 'lucide-react';
 import { useApp } from '../context/AppContext';
 import DeviceModal from '../components/DeviceModal';
+import TreatmentUnitModal from '../components/TreatmentUnitModal';
 import { formatHistoryTimestamp, formatRelativeTime } from '../utils/calculations';
 import config from '../config';
 
 export default function DevicesView() {
-  const { t, language, isAdmin, devices, deleteDevice, refreshLiveData, isRefreshing } = useApp();
+  const {
+    t,
+    language,
+    isAdmin,
+    devices,
+    deleteDevice,
+    refreshLiveData,
+    isRefreshing,
+    treatmentUnits,
+    treatmentUnitsDbMissing,
+    unitSummaries,
+    deleteTreatmentUnit,
+    setActiveUnitId,
+    setCurrentView,
+  } = useApp();
   const [isModalOpen, setIsModalOpen] = useState(false);
   const [editingDevice, setEditingDevice] = useState(null);
+  const [isUnitModalOpen, setIsUnitModalOpen] = useState(false);
+  const [editingUnit, setEditingUnit] = useState(null);
 
   const isLiveMode = !config.isMockEnabled;
+
+  const summaryByUnitId = useMemo(
+    () => new Map((unitSummaries || []).map((s) => [String(s.unitId), s])),
+    [unitSummaries]
+  );
+
+  // Map stationId -> treatment unit name for quick pairing visibility on each sensor card
+  const pairedUnitByStationId = useMemo(() => {
+    const map = new Map();
+    for (const u of treatmentUnits || []) {
+      if (u.preStationId) map.set(Number(u.preStationId), u.name);
+      if (u.postStationId) map.set(Number(u.postStationId), u.name);
+    }
+    return map;
+  }, [treatmentUnits]);
+
+  const handleOpenAddUnit = () => {
+    setEditingUnit(null);
+    setIsUnitModalOpen(true);
+  };
+
+  const handleOpenEditUnit = (unit) => {
+    setEditingUnit(unit);
+    setIsUnitModalOpen(true);
+  };
+
+  const handleDeleteUnit = async (unit) => {
+    if (unit.isVirtual) return;
+    const msg = t('units.deleteConfirm').replace('{name}', unit.name || '');
+    if (!window.confirm(msg)) return;
+    const res = await deleteTreatmentUnit(unit.id);
+    if (!res?.ok) {
+      alert(res?.error === 'permission_denied' ? t('units.errPermissionDenied') : t('alert.deleteFailed'));
+    }
+  };
+
+  const handleOpenUnitDashboard = (unit) => {
+    setActiveUnitId(unit.id);
+    setCurrentView('dashboard');
+  };
 
   const handleOpenAdd = () => {
     setEditingDevice(null);
@@ -99,6 +159,132 @@ export default function DevicesView() {
         </div>
       )}
 
+      {/* SECTION 1: Treatment Units (Pre <-> Post Pairing) */}
+      <div className="units-section">
+        <div className="units-section-head">
+          <div>
+            <h2>
+              <Layers size={18} />
+              <span>{t('units.sectionTitle')}</span>
+              <span className="units-count-pill">{treatmentUnits.length}</span>
+            </h2>
+            <p>{t('units.sectionSubtitle')}</p>
+          </div>
+          {isAdmin && (
+            <button type="button" className="btn btn-primary" onClick={handleOpenAddUnit}>
+              <Plus size={17} />
+              <span>{t('units.addUnit')}</span>
+            </button>
+          )}
+        </div>
+
+        {isLiveMode && treatmentUnitsDbMissing && (
+          <div className="auth-alert error" style={{ marginBottom: 14 }}>
+            <AlertCircle size={15} style={{ flexShrink: 0, marginTop: 2 }} />
+            <span>{t('units.errDbNotMigrated')}</span>
+          </div>
+        )}
+
+        <div className="unit-grid">
+          {treatmentUnits.map((unit) => {
+            const summary = summaryByUnitId.get(String(unit.id));
+            const status = summary?.status || 'nodata';
+            const statusLabel =
+              status === 'alert'
+                ? t('status.critical')
+                : status === 'offline'
+                  ? t('devices.statusOffline')
+                  : status === 'normal'
+                    ? t('status.online')
+                    : t('status.noData');
+
+            return (
+              <div className="glass-card unit-card" key={unit.id}>
+                <div className="unit-card-head">
+                  <div>
+                    <h3>{unit.name}</h3>
+                    {unit.locationNote && <p className="unit-card-loc">{unit.locationNote}</p>}
+                  </div>
+                  <span className={`unit-card-status status-${status}`}>
+                    <span className={`unit-status-dot status-${status}`} />
+                    {statusLabel}
+                  </span>
+                </div>
+
+                <div className="unit-pair-list">
+                  <div className="unit-pair-row">
+                    <span className="station-type-tag before">{t('section.set2')}</span>
+                    {summary?.preDevice ? (
+                      <div className="unit-pair-device">
+                        <strong>{summary.preDevice.name}</strong>
+                        <small>{summary.preDevice.deviceCode}</small>
+                      </div>
+                    ) : (
+                      <span className="unit-pair-empty">{t('units.unassignedShort')}</span>
+                    )}
+                  </div>
+                  <div className="unit-pair-row">
+                    <span className="station-type-tag after">{t('section.set1')}</span>
+                    {summary?.postDevice ? (
+                      <div className="unit-pair-device">
+                        <strong>{summary.postDevice.name}</strong>
+                        <small>{summary.postDevice.deviceCode}</small>
+                      </div>
+                    ) : (
+                      <span className="unit-pair-empty">{t('units.unassignedShort')}</span>
+                    )}
+                  </div>
+                </div>
+
+                <div className="unit-card-actions">
+                  <button
+                    type="button"
+                    className="btn btn-ghost"
+                    style={{ flex: 1 }}
+                    onClick={() => handleOpenUnitDashboard(unit)}
+                  >
+                    <ExternalLink size={14} />
+                    <span>{t('units.openDashboard')}</span>
+                  </button>
+                  {isAdmin && !unit.isVirtual && (
+                    <>
+                      <button
+                        type="button"
+                        className="btn btn-ghost"
+                        onClick={() => handleOpenEditUnit(unit)}
+                        title={t('units.editUnit')}
+                      >
+                        <Edit2 size={15} />
+                      </button>
+                      <button
+                        type="button"
+                        className="btn btn-ghost"
+                        style={{ color: '#f87171', borderColor: 'rgba(248,113,113,0.3)' }}
+                        onClick={() => handleDeleteUnit(unit)}
+                        title={t('common.delete')}
+                      >
+                        <Trash2 size={15} />
+                      </button>
+                    </>
+                  )}
+                </div>
+              </div>
+            );
+          })}
+        </div>
+      </div>
+
+      {/* SECTION 2: Individual Sensor Stations */}
+      <div className="units-section-head" style={{ marginTop: 28, marginBottom: 14 }}>
+        <div>
+          <h2>
+            <Cpu size={18} />
+            <span>{t('units.sensorsSectionTitle')}</span>
+            <span className="units-count-pill">{devices.length}</span>
+          </h2>
+        </div>
+      </div>
+
       <div className="device-grid" id="device-list">
         {devices.length === 0 ? (
           <div className="glass-card" style={{ gridColumn: '1 / -1', textAlign: 'center', color: 'var(--text-muted)', padding: 40 }}>
@@ -121,6 +307,13 @@ export default function DevicesView() {
                     </span>
                     {d.isTest && (
                       <span className="station-type-tag test">{t('history.sourceTest')}</span>
+                    )}
+                    {!d.isTest && d.stationId && (
+                      <span className={`station-type-tag ${pairedUnitByStationId.has(Number(d.stationId)) ? 'paired' : 'unpaired'}`}>
+                        {pairedUnitByStationId.has(Number(d.stationId))
+                          ? `${t('units.pairedBadge')}: ${pairedUnitByStationId.get(Number(d.stationId))}`
+                          : t('units.unpairedBadge')}
+                      </span>
                     )}
                   </div>
 
@@ -209,6 +402,12 @@ export default function DevicesView() {
         isOpen={isModalOpen}
         onClose={() => setIsModalOpen(false)}
         editingDevice={editingDevice}
+      />
+
+      <TreatmentUnitModal
+        isOpen={isUnitModalOpen}
+        onClose={() => setIsUnitModalOpen(false)}
+        editingUnit={editingUnit}
       />
     </div>
   );

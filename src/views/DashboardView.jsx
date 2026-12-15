@@ -12,6 +12,7 @@ import {
 } from 'lucide-react';
 import { useApp } from '../context/AppContext';
 import GaugeChart from '../components/GaugeChart';
+import TreatmentUnitBar from '../components/TreatmentUnitBar';
 import {
   getLatestDashboardSnapshot,
   formatHistoryTimestamp,
@@ -58,11 +59,11 @@ const ParamsCard = React.memo(function ParamsCard({ title, values, suffix = '' }
 export default function DashboardView() {
   const {
     t,
-    historyData,
+    unitHistoryData: historyData,
     theme,
     supabaseError,
     language,
-    devices,
+    unitDevices: devices,
     isRefreshing,
     refreshLiveData,
     isAdmin,
@@ -188,6 +189,8 @@ export default function DashboardView() {
           </div>
         </div>
       </div>
+
+      <TreatmentUnitBar />
 
       {supabaseError && (
         <div

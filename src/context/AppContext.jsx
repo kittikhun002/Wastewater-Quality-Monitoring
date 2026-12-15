@@ -46,11 +46,17 @@ import {
   DEFAULT_DISPLAY_THRESHOLDS,
   normalizeDisplayThresholds,
   validateDisplayThresholds,
+  mergeAfterThresholds,
   getSupabaseMyDisplayThresholds,
   saveSupabaseMyDisplayThresholds,
+  getSupabaseTreatmentUnits,
+  insertSupabaseTreatmentUnit,
+  updateSupabaseTreatmentUnit,
+  deleteSupabaseTreatmentUnit,
 } from '../services/supabaseClient';
 import {
   parseRequestedViewFromUrl,
+  parseRequestedUnitFromUrl,
   clearDeepLinkParamsFromUrl,
   shouldAutoInitLineOnLoad,
   initLineLiff,
@@ -59,6 +65,12 @@ import {
   logoutLineLiff,
   exchangeLineTokenWithServer,
 } from '../services/lineAuth';
+import {
+  buildVirtualDefaultUnit,
+  filterDevicesForUnit,
+  filterRecordsForUnit,
+  computeTreatmentUnitSummaries,
+} from '../utils/treatmentUnits';
 
 const AppContext = createContext(null);
 
@@ -188,8 +200,49 @@ export function AppProvider({ children }) {
 
   // Per-user Display Standard Thresholds (Dashboard + History Chart + 3D View)
   const [displayThresholds, setDisplayThresholds] = useState(() => ({ ...DEFAULT_DISPLAY_THRESHOLDS }));
+  const displayThresholdsRef = useRef(displayThresholds);
+  useEffect(() => {
+    displayThresholdsRef.current = displayThresholds;
+  }, [displayThresholds]);
   const [isThresholdsModalOpen, setIsThresholdsModalOpen] = useState(false);
   const [thresholdsModalFocus, setThresholdsModalFocus] = useState(null); // 'after' | 'before' | null
+
+  // Treatment Units (pair pre <-> post stations per treatment plant)
+  const [rawTreatmentUnits, setRawTreatmentUnits] = useState(() => {
+    if (!config.isMockEnabled) return [];
+    try {
+      const saved = localStorage.getItem('hydroTreatmentUnits');
+      if (saved) {
+        const parsed = JSON.parse(saved);
+        if (Array.isArray(parsed)) return parsed;
+      }
+    } catch { }
+    return [];
+  });
+  const [treatmentUnitsDbMissing, setTreatmentUnitsDbMissing] = useState(false);
+  const [activeUnitId, setActiveUnitIdState] = useState(() => {
+    if (typeof window !== 'undefined') {
+      const urlUnit = parseRequestedUnitFromUrl(window.location.search, window.location.hash);
+      if (urlUnit !== null) return urlUnit;
+    }
+    try {
+      const saved = localStorage.getItem('hydroActiveUnitId');
+      if (saved && /^\d+$/.test(saved)) return Number(saved);
+      if (saved) return saved;
+    } catch { }
+    return null;
+  });
+
+  const setActiveUnitId = useCallback((nextId) => {
+    setActiveUnitIdState(nextId);
+    try {
+      if (nextId !== null && nextId !== undefined) {
+        localStorage.setItem('hydroActiveUnitId', String(nextId));
+      } else {
+        localStorage.removeItem('hydroActiveUnitId');
+      }
+    } catch { }
+  }, []);
 
   // Navigation
   const [currentView, setCurrentView] = useState('dashboard');
@@ -311,6 +364,55 @@ export function AppProvider({ children }) {
   const isViewer = user?.role === 'viewer';
   const mfaPendingEmail = mfaPendingProfile?.email || '';
 
+  // Effective treatment units: real rows from public.treatment_units, or 1 auto-synthesized virtual unit
+  const treatmentUnits = useMemo(() => {
+    if (rawTreatmentUnits.length > 0) return rawTreatmentUnits;
+    const defaultName = language === 'th' ? 'สถานีบำบัดหลัก' : 'Main Treatment Unit';
+    return [buildVirtualDefaultUnit(devices, defaultName)];
+  }, [rawTreatmentUnits, devices, language]);
+
+  const activeUnit = useMemo(() => {
+    if (!treatmentUnits.length) return null;
+    if (activeUnitId !== null && activeUnitId !== undefined) {
+      const matched = treatmentUnits.find((u) => String(u.id) === String(activeUnitId));
+      if (matched) return matched;
+    }
+    return treatmentUnits[0];
+  }, [treatmentUnits, activeUnitId]);
+
+  const unitDevices = useMemo(
+    () => filterDevicesForUnit(devices, activeUnit, treatmentUnits),
+    [devices, activeUnit, treatmentUnits]
+  );
+
+  const unitScopedHistory = useMemo(
+    () =>
+      filterRecordsForUnit({
+        sensorHistory,
+        manualHistory,
+        activeUnit,
+        allUnits: treatmentUnits,
+        includeTestStations: false,
+      }),
+    [sensorHistory, manualHistory, activeUnit, treatmentUnits]
+  );
+
+  const unitSensorHistory = unitScopedHistory.sensorHistory;
+  const unitManualHistory = unitScopedHistory.manualHistory;
+  const unitHistoryData = unitScopedHistory.historyData;
+
+  const unitSummaries = useMemo(
+    () =>
+      computeTreatmentUnitSummaries({
+        units: treatmentUnits,
+        devices,
+        sensorHistory,
+        manualHistory,
+        displayThresholds,
+      }),
+    [treatmentUnits, devices, sensorHistory, manualHistory, displayThresholds]
+  );
+
   // Document title & preferences sync
   useEffect(() => {
     if (config.appTitle) {
@@ -352,6 +454,10 @@ export function AppProvider({ children }) {
   useEffect(() => {
     if (config.isMockEnabled) localStorage.setItem('hydroDevices', JSON.stringify(devices));
   }, [devices]);
+
+  useEffect(() => {
+    if (config.isMockEnabled) localStorage.setItem('hydroTreatmentUnits', JSON.stringify(rawTreatmentUnits));
+  }, [rawTreatmentUnits]);
 
   useEffect(() => {
     if (config.isMockEnabled) localStorage.setItem('hydroUsers', JSON.stringify(users));
@@ -1064,6 +1170,13 @@ export function AppProvider({ children }) {
 
       if (settingsRes.data) {
         setAlertSettings(settingsRes.data);
+        // Keep Dashboard after-treatment ranges synced with authoritative LINE alert columns
+        const syncedDisplay = mergeAfterThresholds(displayThresholdsRef.current, settingsRes.data);
+        displayThresholdsRef.current = syncedDisplay;
+        setDisplayThresholds(syncedDisplay);
+        try {
+          localStorage.setItem(`hydroDisplayThresholds_${activeUser.id}`, JSON.stringify(syncedDisplay));
+        } catch { }
       }
       setAlertLogs(logsRes.data || []);
       return { ok: !settingsRes.error, isMissingTable: settingsRes.isMissingTable };
@@ -1111,15 +1224,21 @@ export function AppProvider({ children }) {
       repeatMinutes,
     };
 
+    // Option A: Always sync after-treatment ranges with Dashboard / History / 3D Display Thresholds
+    const syncedDisplay = mergeAfterThresholds(displayThresholdsRef.current, normalized);
+
     if (config.isMockEnabled) {
       setAlertSettings(normalized);
+      displayThresholdsRef.current = syncedDisplay;
+      setDisplayThresholds(syncedDisplay);
       try {
         localStorage.setItem(`hydroAlertSettings_${activeUser.id}`, JSON.stringify(normalized));
+        localStorage.setItem(`hydroDisplayThresholds_${activeUser.id}`, JSON.stringify(syncedDisplay));
       } catch { }
       return { ok: true, data: normalized };
     }
 
-    const res = await upsertSupabaseMyAlertSettings(activeUser.id, normalized);
+    const res = await upsertSupabaseMyAlertSettings(activeUser.id, normalized, syncedDisplay);
     if (res.error) {
       if (res.isMissingTable) {
         setAlertDbMissing(true);
@@ -1130,6 +1249,12 @@ export function AppProvider({ children }) {
 
     setAlertDbMissing(false);
     setAlertSettings(res.data || normalized);
+    const finalDisplay = res.displayThresholds || syncedDisplay;
+    displayThresholdsRef.current = finalDisplay;
+    setDisplayThresholds(finalDisplay);
+    try {
+      localStorage.setItem(`hydroDisplayThresholds_${activeUser.id}`, JSON.stringify(finalDisplay));
+    } catch { }
     return { ok: true, data: res.data || normalized };
   }, []);
 
@@ -1284,12 +1409,18 @@ export function AppProvider({ children }) {
     try {
       const cached = localStorage.getItem(storageKey);
       if (cached) {
-        setDisplayThresholds(normalizeDisplayThresholds(JSON.parse(cached)));
+        const parsed = normalizeDisplayThresholds(JSON.parse(cached));
+        displayThresholdsRef.current = parsed;
+        setDisplayThresholds(parsed);
       } else {
-        setDisplayThresholds({ ...DEFAULT_DISPLAY_THRESHOLDS });
+        const defaults = { ...DEFAULT_DISPLAY_THRESHOLDS };
+        displayThresholdsRef.current = defaults;
+        setDisplayThresholds(defaults);
       }
     } catch {
-      setDisplayThresholds({ ...DEFAULT_DISPLAY_THRESHOLDS });
+      const defaults = { ...DEFAULT_DISPLAY_THRESHOLDS };
+      displayThresholdsRef.current = defaults;
+      setDisplayThresholds(defaults);
     }
 
     if (config.isMockEnabled) return;
@@ -1298,6 +1429,7 @@ export function AppProvider({ children }) {
     getSupabaseMyDisplayThresholds(user.id).then((res) => {
       if (cancelled) return;
       if (res?.data) {
+        displayThresholdsRef.current = res.data;
         setDisplayThresholds(res.data);
         try {
           localStorage.setItem(storageKey, JSON.stringify(res.data));
@@ -1325,7 +1457,24 @@ export function AppProvider({ children }) {
     }
 
     const normalized = checked.data;
+    displayThresholdsRef.current = normalized;
     setDisplayThresholds(normalized);
+    // Option A: Immediately reflect after-treatment ranges inside LINE Alert Settings state too
+    setAlertSettings((prev) => {
+      const nextAlerts = {
+        ...prev,
+        phMin: normalized.afterPhMin,
+        phMax: normalized.afterPhMax,
+        doMin: normalized.afterDoMin,
+        doMax: normalized.afterDoMax,
+      };
+      if (config.isMockEnabled) {
+        try {
+          localStorage.setItem(`hydroAlertSettings_${activeUser.id}`, JSON.stringify(nextAlerts));
+        } catch { }
+      }
+      return nextAlerts;
+    });
     try {
       localStorage.setItem(`hydroDisplayThresholds_${activeUser.id}`, JSON.stringify(normalized));
     } catch { }
@@ -1539,6 +1688,13 @@ export function AppProvider({ children }) {
 
       setDevices((prev) => prev.filter((d) => d.id !== id));
       setSensorHistory((prev) => prev.filter((item) => item.stationId !== target.stationId));
+      setRawTreatmentUnits((prev) =>
+        prev.map((u) => ({
+          ...u,
+          preStationId: Number(u.preStationId) === Number(target.stationId) ? null : u.preStationId,
+          postStationId: Number(u.postStationId) === Number(target.stationId) ? null : u.postStationId,
+        }))
+      );
       addLog(
         `${t('log.adminDeletedDevice')} <strong>${escapeHtml(target.name)}</strong> (${escapeHtml(target.deviceCode)}).`,
         'DELETE DEVICE'
@@ -1550,6 +1706,153 @@ export function AppProvider({ children }) {
     addLog(`${t('log.adminDeletedDevice')} <strong>${escapeHtml(target.name)}</strong>.`, 'DELETE DEVICE');
     return { ok: true };
   }, [isAdmin, devices, addLog, t]);
+
+  // Treatment Unit CRUD (Admin & SuperAdmin pair pre <-> post stations into named treatment units)
+  const addTreatmentUnit = useCallback(async (unit) => {
+    const cleanName = String(unit?.name || '').trim();
+    if (!cleanName) return { ok: false, error: 'fill_all' };
+
+    const preId = unit.preStationId !== null && unit.preStationId !== '' && unit.preStationId !== undefined
+      ? Number(unit.preStationId)
+      : null;
+    const postId = unit.postStationId !== null && unit.postStationId !== '' && unit.postStationId !== undefined
+      ? Number(unit.postStationId)
+      : null;
+    if (preId !== null && postId !== null && preId === postId) {
+      return { ok: false, error: 'distinct_stations_required' };
+    }
+
+    if (!config.isMockEnabled) {
+      if (!isAdmin) return { ok: false, error: 'permission_denied' };
+      const { data: created, error, isMissingTable } = await insertSupabaseTreatmentUnit({
+        hospitalId: Number(unit.hospitalId) || userRef.current?.hospitalId || 1,
+        name: cleanName,
+        locationNote: unit.locationNote || '',
+        preStationId: preId,
+        postStationId: postId,
+      });
+
+      if (isMissingTable) {
+        setTreatmentUnitsDbMissing(true);
+        return { ok: false, error: 'units_db_not_migrated' };
+      }
+      if (error) {
+        if (error.code === '42501') return { ok: false, error: 'permission_denied' };
+        if (error.code === '23505') return { ok: false, error: 'duplicate_station_pair' };
+        if (error.code === '23514') return { ok: false, error: 'distinct_stations_required' };
+        return { ok: false, error: 'save_failed' };
+      }
+      if (!created) return { ok: false, error: 'save_failed' };
+
+      setTreatmentUnitsDbMissing(false);
+      setRawTreatmentUnits((prev) => [...prev, created]);
+      addLog(
+        `Admin added treatment unit <strong>${escapeHtml(created.name)}</strong>.`,
+        'CREATE UNIT'
+      );
+      return { ok: true, data: created };
+    }
+
+    const created = {
+      id: Date.now(),
+      unitId: Date.now(),
+      hospitalId: 1,
+      name: cleanName,
+      locationNote: String(unit.locationNote || '').trim(),
+      preStationId: preId,
+      postStationId: postId,
+      isActive: true,
+      isVirtual: false,
+    };
+    setRawTreatmentUnits((prev) => [...prev, created]);
+    addLog(`Admin added treatment unit <strong>${escapeHtml(created.name)}</strong>.`, 'CREATE UNIT');
+    return { ok: true, data: created };
+  }, [isAdmin, addLog]);
+
+  const updateTreatmentUnit = useCallback(async (unitId, updated) => {
+    const cleanName = String(updated?.name || '').trim();
+    if (!cleanName) return { ok: false, error: 'fill_all' };
+
+    const preId = updated.preStationId !== null && updated.preStationId !== '' && updated.preStationId !== undefined
+      ? Number(updated.preStationId)
+      : null;
+    const postId = updated.postStationId !== null && updated.postStationId !== '' && updated.postStationId !== undefined
+      ? Number(updated.postStationId)
+      : null;
+    if (preId !== null && postId !== null && preId === postId) {
+      return { ok: false, error: 'distinct_stations_required' };
+    }
+
+    if (!config.isMockEnabled) {
+      if (!isAdmin) return { ok: false, error: 'permission_denied' };
+      const { data: saved, error, isMissingTable } = await updateSupabaseTreatmentUnit(unitId, {
+        name: cleanName,
+        locationNote: updated.locationNote ?? '',
+        hospitalId: updated.hospitalId,
+        preStationId: preId,
+        postStationId: postId,
+      });
+
+      if (isMissingTable) {
+        setTreatmentUnitsDbMissing(true);
+        return { ok: false, error: 'units_db_not_migrated' };
+      }
+      if (error) {
+        if (error.code === '42501') return { ok: false, error: 'permission_denied' };
+        if (error.code === '23505') return { ok: false, error: 'duplicate_station_pair' };
+        if (error.code === '23514') return { ok: false, error: 'distinct_stations_required' };
+        return { ok: false, error: 'save_failed' };
+      }
+      if (!saved) return { ok: false, error: 'save_failed' };
+
+      setRawTreatmentUnits((prev) => prev.map((u) => (String(u.id) === String(unitId) ? saved : u)));
+      addLog(
+        `Admin updated treatment unit <strong>${escapeHtml(saved.name)}</strong>.`,
+        'UPDATE UNIT'
+      );
+      return { ok: true, data: saved };
+    }
+
+    setRawTreatmentUnits((prev) =>
+      prev.map((u) =>
+        String(u.id) === String(unitId)
+          ? {
+              ...u,
+              name: cleanName,
+              locationNote: String(updated.locationNote || '').trim(),
+              preStationId: preId,
+              postStationId: postId,
+            }
+          : u
+      )
+    );
+    return { ok: true };
+  }, [isAdmin, addLog]);
+
+  const deleteTreatmentUnit = useCallback(async (unitId) => {
+    const target = rawTreatmentUnits.find((u) => String(u.id) === String(unitId));
+    if (!target) return { ok: false, error: 'not_found' };
+
+    if (!config.isMockEnabled) {
+      if (!isAdmin) return { ok: false, error: 'permission_denied' };
+      const { ok, error, isMissingTable } = await deleteSupabaseTreatmentUnit(unitId);
+      if (isMissingTable) {
+        setTreatmentUnitsDbMissing(true);
+        return { ok: false, error: 'units_db_not_migrated' };
+      }
+      if (!ok) {
+        if (error?.code === '42501') return { ok: false, error: 'permission_denied' };
+        return { ok: false, error: 'delete_failed' };
+      }
+    }
+
+    setRawTreatmentUnits((prev) => prev.filter((u) => String(u.id) !== String(unitId)));
+    if (String(activeUnitId) === String(unitId)) {
+      setActiveUnitId(null);
+    }
+    addLog(`Admin deleted treatment unit <strong>${escapeHtml(target.name)}</strong>.`, 'DELETE UNIT');
+    return { ok: true };
+  }, [isAdmin, rawTreatmentUnits, activeUnitId, setActiveUnitId, addLog]);
 
   // User actions (synced to `user_profiles` in Supabase mode: admin manages all except superadmin)
   const addUser = useCallback(async (userData) => {
@@ -1761,10 +2064,11 @@ export function AppProvider({ children }) {
     const loadMeasurementsAndStations = async () => {
       setSupabaseError(null);
 
-      const [hospitalsRes, stationsRes, manualRes] = await Promise.all([
+      const [hospitalsRes, stationsRes, manualRes, unitsRes] = await Promise.all([
         getSupabaseHospitals(),
         getSupabaseStations(),
         getSupabaseManualMeasurements(200),
+        getSupabaseTreatmentUnits(),
       ]);
 
       if (cancelled) return;
@@ -1806,6 +2110,10 @@ export function AppProvider({ children }) {
 
       if (manualRes.data !== null) {
         setManualHistory(manualRes.data);
+      }
+      setTreatmentUnitsDbMissing(Boolean(unitsRes?.isMissingTable));
+      if (Array.isArray(unitsRes?.data)) {
+        setRawTreatmentUnits(unitsRes.data);
       }
 
       const measurementsRes = await getSupabaseMeasurements(200, nextStationMap);
@@ -1966,10 +2274,11 @@ export function AppProvider({ children }) {
     if (config.isMockEnabled || !isAuthenticated) return { ok: true };
     setIsRefreshing(true);
     try {
-      const [hospitalsRes, stationsRes, manualRes] = await Promise.all([
+      const [hospitalsRes, stationsRes, manualRes, unitsRes] = await Promise.all([
         getSupabaseHospitals(),
         getSupabaseStations(),
         getSupabaseManualMeasurements(200),
+        getSupabaseTreatmentUnits(),
       ]);
 
       const firstErr = stationsRes.error || hospitalsRes.error;
@@ -2001,6 +2310,10 @@ export function AppProvider({ children }) {
       if (manualRes.data !== null) {
         setManualHistory(manualRes.data);
       }
+      setTreatmentUnitsDbMissing(Boolean(unitsRes?.isMissingTable));
+      if (Array.isArray(unitsRes?.data)) {
+        setRawTreatmentUnits(unitsRes.data);
+      }
 
       const measurementsRes = await getSupabaseMeasurements(200, nextStationMap);
       if (measurementsRes.error) {
@@ -2030,9 +2343,19 @@ export function AppProvider({ children }) {
       const preferred =
         matching.find((s) => !String(s.device_code || '').toLowerCase().includes('test')) || matching[0];
 
+      const activeUnitStationId =
+        record.mode === 'before' ? activeUnit?.preStationId : activeUnit?.postStationId;
+      const resolvedUnitId =
+        record.unitId !== undefined
+          ? record.unitId
+          : activeUnit && !activeUnit.isVirtual
+            ? activeUnit.id
+            : null;
+
       const saved = await insertSupabaseManualMeasurement(record, {
         hospitalId: user?.hospitalId ?? 1,
-        stationId: record.stationId ?? preferred?.station_id ?? null,
+        stationId: record.stationId ?? activeUnitStationId ?? preferred?.station_id ?? null,
+        unitId: resolvedUnitId,
         sensorRecordId: record.sensorRecordId ?? null,
         recordedBy: actor,
       });
@@ -2060,6 +2383,7 @@ export function AppProvider({ children }) {
       isManual: true,
       recordedBy: actor,
       stationId: record.stationId ?? null,
+      unitId: record.unitId ?? (activeUnit && !activeUnit.isVirtual ? activeUnit.id : null),
       sensorRecordId: record.sensorRecordId ?? null,
     };
     setManualHistory((prev) => [localRecord, ...prev].slice(0, 500));
@@ -2068,7 +2392,7 @@ export function AppProvider({ children }) {
       'MANUAL ENTRY'
     );
     return { ok: true, data: localRecord };
-  }, [user, addLog, t]);
+  }, [user, activeUnit, addLog, t]);
 
   // Edit an existing manual measurement record (sensor records are read-only)
   const updateHistoryRecord = useCallback(async (record, updatedValues) => {
@@ -2211,6 +2535,20 @@ export function AppProvider({ children }) {
       addDevice,
       updateDevice,
       deleteDevice,
+      treatmentUnits,
+      rawTreatmentUnits,
+      treatmentUnitsDbMissing,
+      activeUnitId,
+      setActiveUnitId,
+      activeUnit,
+      unitDevices,
+      unitSensorHistory,
+      unitManualHistory,
+      unitHistoryData,
+      unitSummaries,
+      addTreatmentUnit,
+      updateTreatmentUnit,
+      deleteTreatmentUnit,
       users,
       addUser,
       updateUser,
@@ -2293,6 +2631,20 @@ export function AppProvider({ children }) {
       addDevice,
       updateDevice,
       deleteDevice,
+      treatmentUnits,
+      rawTreatmentUnits,
+      treatmentUnitsDbMissing,
+      activeUnitId,
+      setActiveUnitId,
+      activeUnit,
+      unitDevices,
+      unitSensorHistory,
+      unitManualHistory,
+      unitHistoryData,
+      unitSummaries,
+      addTreatmentUnit,
+      updateTreatmentUnit,
+      deleteTreatmentUnit,
       users,
       addUser,
       updateUser,

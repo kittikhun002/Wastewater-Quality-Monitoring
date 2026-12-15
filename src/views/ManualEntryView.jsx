@@ -18,6 +18,8 @@ import {
 } from '../utils/calculations';
 import HistoryDataTables from '../components/HistoryDataTables';
 import ManualEditModal from '../components/ManualEditModal';
+import TreatmentUnitBar from '../components/TreatmentUnitBar';
+import { filterRecordsForUnit } from '../utils/treatmentUnits';
 import config from '../config';
 
 const FIELD_DEFINITIONS = {
@@ -86,9 +88,11 @@ export default function ManualEntryView() {
     t,
     language,
     theme,
-    historyData,
-    sensorHistory,
-    manualHistory,
+    unitHistoryData: historyData,
+    unitSensorHistory: sensorHistory,
+    unitManualHistory: manualHistory,
+    treatmentUnits,
+    activeUnit,
     queryHistoryDateRange,
     addHistoryRecord,
     updateHistoryRecord,
@@ -150,8 +154,8 @@ export default function ManualEntryView() {
     })
   );
 
-  // Sync form defaults when mode / latest sensor / paired manual changes without wiping unsaved edits
-  const syncSignature = `${mode}|${latestSensor?.id || 'none'}|${existingPairedManual?.id || 'new'}`;
+  // Sync form defaults when mode / unit / latest sensor / paired manual changes without wiping unsaved edits
+  const syncSignature = `${activeUnit?.id || 'default'}|${mode}|${latestSensor?.id || 'none'}|${existingPairedManual?.id || 'new'}`;
   const lastSyncedRef = useRef(syncSignature);
 
   useEffect(() => {
@@ -178,7 +182,16 @@ export default function ManualEntryView() {
     [appliedStartDate, appliedEndDate, tableSourceFilter]
   );
 
-  const tableDataset = tableRangedHistory !== null ? tableRangedHistory : historyData;
+  const tableDataset = useMemo(() => {
+    if (tableRangedHistory === null) return historyData;
+    return filterRecordsForUnit({
+      sensorHistory: tableRangedHistory.sensorData || [],
+      manualHistory: tableRangedHistory.manualData || [],
+      activeUnit,
+      allUnits: treatmentUnits,
+      includeTestStations: false,
+    }).historyData;
+  }, [tableRangedHistory, historyData, activeUnit, treatmentUnits]);
 
   const tableBeforeData = useMemo(
     () => getProcessedHistoryViewData(tableDataset, 'before', 'daily', language, tableFilters),
@@ -190,7 +203,7 @@ export default function ManualEntryView() {
     [tableDataset, language, tableFilters]
   );
 
-  const tableResetKey = `${appliedStartDate}|${appliedEndDate}|${tableSourceFilter}`;
+  const tableResetKey = `${activeUnit?.id || 'default'}|${appliedStartDate}|${appliedEndDate}|${tableSourceFilter}`;
 
   const sensorPhVal = latestSensor ? (isBefore ? latestSensor.postPh : latestSensor.ph) : '-';
   const sensorDoVal = latestSensor ? (isBefore ? latestSensor.postDo : latestSensor.do) : '-';
@@ -201,15 +214,22 @@ export default function ManualEntryView() {
     if (!savedRecord || tableRangedHistory === null) return;
     setTableRangedHistory((prev) => {
       if (!prev) return prev;
-      return isEdit
-        ? prev.map((item) => (item.id === savedRecord.id ? savedRecord : item))
-        : [savedRecord, ...prev.filter((item) => item.id !== savedRecord.id)];
+      const nextManual = isEdit
+        ? (prev.manualData || []).map((item) => (item.id === savedRecord.id ? savedRecord : item))
+        : [savedRecord, ...(prev.manualData || []).filter((item) => item.id !== savedRecord.id)];
+      return { ...prev, manualData: nextManual };
     });
   };
 
   const syncTableCacheOnDelete = (deletedId) => {
     if (!deletedId || tableRangedHistory === null) return;
-    setTableRangedHistory((prev) => (prev ? prev.filter((item) => item.id !== deletedId) : prev));
+    setTableRangedHistory((prev) => {
+      if (!prev) return prev;
+      return {
+        ...prev,
+        manualData: (prev.manualData || []).filter((item) => item.id !== deletedId),
+      };
+    });
   };
 
   const handleModeChange = (e) => {
@@ -359,7 +379,10 @@ export default function ManualEntryView() {
           endDate: tableEndDate || null,
         });
         if (res?.data !== null) {
-          setTableRangedHistory(res.data);
+          setTableRangedHistory({
+            sensorData: res.sensorData || [],
+            manualData: res.manualData || [],
+          });
         }
       } finally {
         setIsTableFiltering(false);
@@ -407,6 +430,8 @@ export default function ManualEntryView() {
           <p style={{ color: 'var(--text-muted)' }}>{t('manual.subtitle')}</p>
         </div>
       </div>
+
+      <TreatmentUnitBar />
 
       {savedNotice && (
         <div className="manual-success-banner">

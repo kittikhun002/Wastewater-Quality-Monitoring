@@ -2,6 +2,7 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { ArrowLeft, Plus, Minus, RotateCcw, RefreshCw, Tag, X } from 'lucide-react';
 import { useApp } from '../context/AppContext';
 import { createPondScene } from '../three/pondScene';
+import TreatmentUnitBar from '../components/TreatmentUnitBar';
 import {
   getLatestDashboardSnapshot,
   formatHistoryTimestamp,
@@ -168,7 +169,15 @@ function NextSlot({ t }) {
 }
 
 export default function Pond3DView() {
-  const { t, theme, language, historyData, devices, setCurrentView, displayThresholds } = useApp();
+  const {
+    t,
+    theme,
+    language,
+    unitHistoryData: historyData,
+    unitDevices: devices,
+    setCurrentView,
+    displayThresholds,
+  } = useApp();
   const hostRef = useRef(null);
   const sceneRef = useRef(null);
   const cardRefs = { pre: useRef(null), post: useRef(null) };
@@ -307,6 +316,8 @@ export default function Pond3DView() {
           </button>
         </div>
       </div>
+
+      <TreatmentUnitBar compact />
 
       <div className="p3d-stage">
         <div ref={hostRef} className="p3d-canvas" />

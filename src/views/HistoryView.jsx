@@ -7,13 +7,18 @@ import {
 } from '../utils/calculations';
 import PondTrendChart from '../components/PondTrendChart';
 import HistoryDataTables from '../components/HistoryDataTables';
+import TreatmentUnitBar from '../components/TreatmentUnitBar';
+import { filterRecordsForUnit } from '../utils/treatmentUnits';
 import config from '../config';
 
 export default function HistoryView() {
   const {
     t,
     language,
-    historyData,
+    sensorHistory,
+    manualHistory,
+    treatmentUnits,
+    activeUnit,
     historyViewMode,
     setHistoryViewMode,
     queryHistoryDateRange,
@@ -41,7 +46,17 @@ export default function HistoryView() {
   );
 
   // Use isolated rangedHistory when a date range is active so live Dashboard & 60s poll stay unaffected
-  const sourceDataset = rangedHistory !== null ? rangedHistory : historyData;
+  const sourceDataset = useMemo(() => {
+    const rawSensor = rangedHistory !== null ? rangedHistory.sensorData : sensorHistory;
+    const rawManual = rangedHistory !== null ? rangedHistory.manualData : manualHistory;
+    return filterRecordsForUnit({
+      sensorHistory: rawSensor,
+      manualHistory: rawManual,
+      activeUnit,
+      allUnits: treatmentUnits,
+      includeTestStations,
+    }).historyData;
+  }, [rangedHistory, sensorHistory, manualHistory, activeUnit, treatmentUnits, includeTestStations]);
 
   const afterViewData = useMemo(
     () => getProcessedHistoryViewData(sourceDataset, 'after', historyViewMode, language, activeFilters),
@@ -75,7 +90,10 @@ export default function HistoryView() {
           endDate: endDate || null,
         });
         if (res?.data !== null) {
-          setRangedHistory(res.data);
+          setRangedHistory({
+            sensorData: res.sensorData || [],
+            manualData: res.manualData || [],
+          });
         }
       } finally {
         setIsFiltering(false);
@@ -94,7 +112,7 @@ export default function HistoryView() {
   };
 
   const isDaily = historyViewMode === 'daily';
-  const resetKey = `${historyViewMode}|${appliedStartDate}|${appliedEndDate}|${sourceFilter}|${includeTestStations}`;
+  const resetKey = `${activeUnit?.id || 'default'}|${historyViewMode}|${appliedStartDate}|${appliedEndDate}|${sourceFilter}|${includeTestStations}`;
 
   return (
     <div id="history-view" className="page-section active">
@@ -125,6 +143,8 @@ export default function HistoryView() {
           </button>
         </div>
       </div>
+
+      <TreatmentUnitBar />
 
       {/* Filter Bar: Date Range, Source Filter, Test Station Toggle */}
       <form className="glass-card history-filter-bar" onSubmit={handleApplyDateFilter}>

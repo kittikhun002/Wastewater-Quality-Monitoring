@@ -444,6 +444,10 @@ export default function LineAlertSettingsModal() {
                 </div>
               </div>
 
+              <p className="alert-hint-text" style={{ marginTop: -2 }}>
+                {t('alerts.syncDashboardHint')}
+              </p>
+
               {/* Sensor Offline Detection */}
               <div className="alert-range-group">
                 <div className="alert-range-header">
